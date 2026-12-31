@@ -1,0 +1,11 @@
+# Build artifacts
+/target/
+
+# Local cargo home (offline cache workaround for NTFS)
+/.cargo-home/
+
+# Agent workspace data
+/.workbuddy/
+
+# Development hand-off notes (kept out of version control)
+/docs/

@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "updated": "2027-01-01",
+  "libjs_sys": {
+    "repository": "https://github.com/tukijs/libjs-sys",
+    "rev": "7d709881ba8c2a2b83aa6d7b61527dce5500746b",
+    "package_version": "0.1.4"
+  },
+  "ladybird_revision": "6a723286c2e4fe07ae6b2029812530e47e8799e7",
+  "engine_snapshot": "018b0a452cc2a332a664d25ccbff388255da4da1b5672c75201ecb6cbe2abe6f",
+  "native_release": {
+    "tag": "libjs-6a723286c2e4fe07ae6b2029812530e47e8799e7-9dde80708c36",
+    "recipe": "9dde80708c36117698637a58f218d3042452fe6f2dcd7ab5404469d5a9304e21"
+  },
+  "notes": [
+    "rev pins the upstream commit whose artifacts.lock.json publishes prebuilt native archives for all five targets; a revision without published archives would require a local LibJS source build (CMake/Ninja/Clang/ICU).",
+    "engine_snapshot is sha256(engine.lock.json) of the pinned commit, i.e. the value libjs_sys::ENGINE_SNAPSHOT compiles to.",
+    "Never bump any of these fields without re-running scripts/verify.py and the native smoke test."
+  ]
+}

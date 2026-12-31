@@ -1,0 +1,617 @@
+//! The single-threaded runtime core: VM lifecycle, realm, ops and event loop.
+//!
+//! # Lifecycle
+//!
+//! ```text
+//! LibJsVm::attach(callbacks)            // tuki_core_attach + Vm::create
+//!   └─ Realm::initialize_host_defined_realm   // pushes the host execution context
+//!        └─ CellRoot<Realm>                    // keeps the realm alive across GC
+//!   └─ extensions register ops + bootstrap JS
+//!   └─ eval_script / poll_event_loop
+//! Drop:
+//!   pop host execution context
+//!   drop roots and context
+//!   drop LibJsVm                          // Vm destroyed, then tuki_core_detach
+//!   drop EventLoop                        // last: detach cancels through its callbacks
+//! ```
+//!
+//! `RuntimeCore` is `!Send + !Sync` because it contains [`LibJsVm`]. This is
+//! intentional: LibJS's GC and execution stack are thread-bound, and every GC
+//! handle owned by the core must be dropped on the owning thread before the
+//! VM. The field declaration order in [`RuntimeCore`] encodes the required drop
+//! order; do not reorder fields without re-checking `Drop`.
+
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::sync::mpsc::Receiver;
+
+use sinter_libjs::LibJsVm;
+use sinter_libjs::ak::{Utf16FlyString, Utf16String};
+use sinter_libjs::api::{
+    Attribute, CellRoot, ErrorKind, NativeFunction, Object, OwnedExecutionContext, PrimitiveString,
+    PropertyAttributes, PropertyKey, Realm, Script, ThrowCompletionOr, Trace, Utf16View, Value,
+    Visitor, Vm,
+};
+use sinter_libjs::jit::{self, JitMode};
+
+use crate::async_ops::{
+    self, CompletionError, CompletionSender, CompletionValue, OpCompletion, PendingPromises,
+};
+use crate::error::SinterError;
+use crate::event_loop::{EventLoop, PollReport};
+use crate::extension::Extension;
+use crate::ops::{OpDescriptor, OpDispatch, OpError, OpInvocation, OpRegistry, OpResult};
+use crate::state::OpState;
+
+/// Property attributes for host-installed globals (`Deno`, `Deno.core`,
+/// `Deno.core.ops`, individual ops): writable and configurable, not enumerable,
+/// matching how engines install built-ins.
+const fn host_property_attributes() -> PropertyAttributes {
+    PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE)
+}
+
+/// Options used when creating a [`RuntimeCore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeOptions {
+    /// Optional JIT mode to freeze for this process before the first VM is
+    /// created. `None` keeps the engine default (or the ambient `LIBJS_JIT`).
+    ///
+    /// The mode is process-wide because the engine reads `LIBJS_JIT` when a VM
+    /// is created; see [`sinter_libjs::jit`].
+    pub jit: Option<JitMode>,
+}
+
+impl RuntimeOptions {
+    /// Default options (ambient JIT configuration).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { jit: None }
+    }
+
+    /// Sets the process-wide JIT mode.
+    #[must_use]
+    pub const fn with_jit(mut self, mode: JitMode) -> Self {
+        self.jit = Some(mode);
+        self
+    }
+}
+
+/// Captured state of one JS-visible native function that dispatches to an op.
+///
+/// It stores only Rust data (`Rc<RefCell<OpState>>`, a function pointer and a
+/// static name). It deliberately never holds `Gc`/`Value` handles, which is why
+/// its [`Trace`] implementation is a no-op.
+struct OpCapture {
+    name: &'static str,
+    dispatch: OpDispatch,
+    state: Rc<RefCell<OpState>>,
+    pending: Weak<RefCell<PendingPromises>>,
+    completions: CompletionSender,
+}
+
+// SAFETY: `OpCapture` reaches no GC cells; it contains only Rust-side data.
+unsafe impl Trace for OpCapture {
+    fn trace<'c>(&'c self, _visitor: &mut Visitor<'c>) {}
+}
+
+impl OpCapture {
+    fn invoke(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let mut state = match self.state.try_borrow_mut() {
+            Ok(state) => state,
+            Err(_) => {
+                return OpError::internal(format!(
+                    "reentrant call to op `{}` while the op state is borrowed",
+                    self.name
+                ))
+                .into_throw(vm);
+            }
+        };
+        let pending_owner = self.pending.upgrade();
+        let mut pending_guard = match pending_owner.as_ref() {
+            Some(owner) => match owner.try_borrow_mut() {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    return OpError::internal(format!(
+                        "reentrant async op `{}` while pending promises are borrowed",
+                        self.name
+                    ))
+                    .into_throw(vm);
+                }
+            },
+            None => None,
+        };
+        let result = {
+            let mut invocation = OpInvocation::new(
+                vm,
+                self.name,
+                pending_guard.as_deref_mut(),
+                &self.completions,
+            );
+            (self.dispatch)(&mut state, &mut invocation)
+        };
+        match result {
+            Ok(OpResult::Sync(value)) => Ok(value),
+            Ok(OpResult::Async { promise_id }) => {
+                match pending_guard
+                    .as_deref()
+                    .and_then(|pending| pending.value_of(promise_id))
+                {
+                    Some(value) => Ok(value),
+                    None => OpError::internal(format!(
+                        "async op `{}` returned unknown promise id {promise_id}",
+                        self.name
+                    ))
+                    .into_throw(vm),
+                }
+            }
+            Err(error) => error.into_throw(vm),
+        }
+    }
+}
+
+/// Core runtime hosted on one thread.
+///
+/// Field order is drop order (top to bottom). GC roots and the host execution
+/// context are dropped before the VM; the event loop is declared last so it
+/// outlives the VM, because `tuki_core_detach` runs the engine's `cancel`
+/// callbacks.
+pub struct RuntimeCore {
+    /// Execution context created by realm initialization and left on the VM's
+    /// stack as the host frame. Never read after construction; owned so it
+    /// outlives all script evaluations and is dropped before the VM.
+    #[expect(dead_code, reason = "owned for drop order; the VM borrows it")]
+    realm_context: OwnedExecutionContext,
+    /// Root keeping the realm (and therefore global object and intrinsics)
+    /// alive between script evaluations.
+    realm: CellRoot<Realm>,
+    /// Root for the lazily created `Deno.core.ops` object.
+    ops_object: Option<CellRoot<Object>>,
+    /// Shared with native-function captures so JavaScript can call ops.
+    op_state: Rc<RefCell<OpState>>,
+    ops: OpRegistry,
+    extension_names: Vec<&'static str>,
+    /// Rooted pending promises for async ops. The only strong owner is this
+    /// field, so roots are released before the VM is dropped.
+    pending: Rc<RefCell<PendingPromises>>,
+    /// Cloneable sender handed to async ops.
+    completion_tx: CompletionSender,
+    /// Completion messages drained on the owning thread by `poll_event_loop`.
+    completion_rx: Receiver<OpCompletion>,
+    vm: LibJsVm,
+    event_loop: Box<EventLoop>,
+}
+
+impl RuntimeCore {
+    /// Creates a runtime with default options.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the native endpoint cannot be attached, the archive does not
+    /// match the Rust sources, or realm initialization throws.
+    pub fn new() -> Result<Self, SinterError> {
+        Self::with_options(RuntimeOptions::default())
+    }
+
+    /// Creates a runtime with explicit options.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the requested JIT mode conflicts with an already frozen
+    /// process mode, when the native endpoint cannot be attached, or when realm
+    /// initialization throws.
+    pub fn with_options(options: RuntimeOptions) -> Result<Self, SinterError> {
+        if let Some(mode) = options.jit {
+            jit::configure_process(mode)?;
+        }
+
+        let (pending, completion_tx, completion_rx) = async_ops::create_channel();
+
+        // Boxed before attach so its inner allocation has a stable address for
+        // the callback context pointers.
+        let event_loop = Box::new(EventLoop::new());
+        let (callbacks, context, wake_context) = event_loop.host_endpoint();
+
+        // SAFETY: `event_loop` is boxed, moved into `Self` below, and declared
+        // after `vm`, so it is alive until after `LibJsVm::drop` calls
+        // `tuki_core_detach`. `event_loop` is idle and owned by this thread.
+        let vm = unsafe { LibJsVm::attach(callbacks, context, wake_context) }?;
+
+        let realm_context = {
+            let engine = vm.vm();
+            Realm::initialize_host_defined_realm(engine, None, None)
+                .map_err(|throw| SinterError::realm_init(engine, throw.value()))?
+        };
+        let realm = realm_context.realm().ok_or(SinterError::RealmInit {
+            message: "realm initialization completed without installing a realm".to_owned(),
+        })?;
+
+        Ok(Self {
+            realm_context,
+            realm: CellRoot::new(realm),
+            ops_object: None,
+            op_state: Rc::new(RefCell::new(OpState::new())),
+            ops: OpRegistry::new(),
+            extension_names: Vec::new(),
+            pending,
+            completion_tx,
+            completion_rx,
+            vm,
+            event_loop,
+        })
+    }
+
+    /// Registers an extension: ops, `on_init`, then `bootstrap_js`.
+    ///
+    /// Registration follows the order documented on [`Extension`]. A failing
+    /// `bootstrap_js` aborts setup; callers should treat the runtime as
+    /// uninitialized if registration returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a duplicate extension name, duplicate/empty op name, a
+    /// reentrantly borrowed op state, or a parse/runtime error in the
+    /// bootstrap script.
+    pub fn register_extension<E: Extension + 'static>(
+        &mut self,
+        extension: E,
+    ) -> Result<(), SinterError> {
+        let name = extension.name();
+        if self.extension_names.contains(&name) {
+            return Err(SinterError::DuplicateExtension { name });
+        }
+
+        let descriptors: Vec<OpDescriptor> = extension.ops();
+        let first_new = self.ops.len();
+        let indices = self.ops.register_all(descriptors)?;
+        debug_assert_eq!(
+            indices.first().copied(),
+            (first_new < self.ops.len()).then_some(first_new)
+        );
+
+        if !indices.is_empty() {
+            self.install_ops_object()?;
+            self.bind_ops(first_new..self.ops.len());
+        }
+
+        {
+            let mut state = self
+                .op_state
+                .try_borrow_mut()
+                .map_err(|_| SinterError::OpStateBorrowed)?;
+            extension.on_init(&mut state);
+        }
+
+        let bootstrap = extension.bootstrap_js();
+        if !bootstrap.is_empty() {
+            let filename = format!("<bootstrap:{}>", extension.name());
+            self.eval_script(&filename, bootstrap)?;
+        }
+
+        self.extension_names.push(name);
+        Ok(())
+    }
+
+    /// Lazily creates `globalThis.Deno.core.ops`.
+    fn install_ops_object(&mut self) -> Result<(), SinterError> {
+        if self.ops_object.is_some() {
+            return Ok(());
+        }
+        let realm = self.realm.cell();
+        let ops_root = {
+            let engine = self.vm.vm();
+            let deno = Object::create(engine, realm, Some(realm.object_prototype()));
+            let core = Object::create(engine, realm, Some(realm.object_prototype()));
+            let ops = Object::create(engine, realm, Some(realm.object_prototype()));
+            let attributes = host_property_attributes();
+            core.define_direct_property(
+                engine,
+                &PropertyKey::from_utf8("ops"),
+                Value::from_object(ops),
+                attributes,
+            );
+            deno.define_direct_property(
+                engine,
+                &PropertyKey::from_utf8("core"),
+                Value::from_object(core),
+                attributes,
+            );
+            realm.global_object().define_direct_property(
+                engine,
+                &PropertyKey::from_utf8("Deno"),
+                Value::from_object(deno),
+                attributes,
+            );
+            CellRoot::new(ops)
+        };
+        self.ops_object = Some(ops_root);
+        Ok(())
+    }
+
+    /// Installs native functions for the ops in `range` under
+    /// `Deno.core.ops`.
+    fn bind_ops(&self, range: std::ops::Range<usize>) {
+        let engine = self.vm.vm();
+        let realm = self.realm.cell();
+        let ops_object = self
+            .ops_object
+            .as_ref()
+            .expect("ops object is installed before binding")
+            .cell();
+        for index in range {
+            let descriptor = *self
+                .ops
+                .get_by_index(index)
+                .expect("op index comes from the registry");
+            let captures = OpCapture {
+                name: descriptor.name,
+                dispatch: descriptor.dispatch,
+                state: Rc::clone(&self.op_state),
+                pending: async_ops::weak(&self.pending),
+                completions: self.completion_tx.clone(),
+            };
+            let js_name = Utf16FlyString::from_utf8(descriptor.name);
+            let function = NativeFunction::create_with_name(
+                engine,
+                realm,
+                &js_name,
+                captures,
+                |vm, capture: &OpCapture| capture.invoke(vm),
+            );
+            ops_object.define_direct_property(
+                engine,
+                &PropertyKey::from_utf8(descriptor.name),
+                Value::from_object(function),
+                host_property_attributes(),
+            );
+        }
+    }
+
+    /// Parses and evaluates a classic script, then drains the microtask queue.
+    ///
+    /// The returned value is the script's completion value. When the script
+    /// throws (or parsing fails), an error is returned and the host frame stays
+    /// usable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SinterError::Parse`] for syntax errors and
+    /// [`SinterError::Exception`] for an uncaught JavaScript exception.
+    pub fn eval_script(&mut self, filename: &str, source: &str) -> Result<Value, SinterError> {
+        let engine = self.vm.vm();
+        let realm = self.realm.cell();
+        let source_utf16 = Utf16String::from_utf8(source);
+        let script = match Script::parse_with_filename(engine, &source_utf16, realm, filename) {
+            Ok(script) => script,
+            Err(errors) => {
+                let message = errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(SinterError::Parse {
+                    filename: filename.to_owned(),
+                    message,
+                });
+            }
+        };
+        // Root the script across evaluation: running it may allocate and
+        // trigger GC before the first bytecode reads it.
+        let script_root = CellRoot::new(script);
+        match engine.run_script(script_root.cell(), None) {
+            Ok(value) => {
+                drop(script_root);
+                self.drain_microtasks();
+                Ok(value)
+            }
+            Err(throw) => Err(SinterError::exception(engine, throw.value())),
+        }
+    }
+
+    /// Drains queued promise jobs (the microtask checkpoint).
+    ///
+    /// Called automatically at the end of [`eval_script`](Self::eval_script)
+    /// and [`poll_event_loop`](Self::poll_event_loop).
+    pub fn drain_microtasks(&mut self) {
+        self.vm.vm().run_queued_promise_jobs();
+    }
+
+    /// Settles completed async ops, fires due engine timers, dispatches
+    /// deferred events, then drains microtasks.
+    ///
+    /// One call performs one pass; callers that wait for work should loop until
+    /// the returned report is idle, no timers are armed and
+    /// [`pending_promise_count`](Self::pending_promise_count) is zero.
+    pub fn poll_event_loop(&mut self) -> PollReport {
+        let settled = self.drain_completions();
+        let mut report = self.event_loop.poll();
+        report.promises_settled = settled;
+        self.drain_microtasks();
+        report
+    }
+
+    /// Returns a clone of the completion sender used by async ops.
+    ///
+    /// The sender is `Send`; async ops normally obtain it through
+    /// [`OpInvocation::completion_sender`](crate::OpInvocation::completion_sender)
+    /// and move a clone to the thread that finishes the work.
+    #[must_use]
+    pub fn completion_sender(&self) -> CompletionSender {
+        self.completion_tx.clone()
+    }
+
+    /// Number of pending promises belonging to async ops.
+    #[must_use]
+    pub fn pending_promise_count(&self) -> usize {
+        self.pending.try_borrow().map_or(0, |pending| pending.len())
+    }
+
+    /// Drains queued completion messages and settles their promises.
+    fn drain_completions(&mut self) -> usize {
+        let mut settled = 0;
+        while let Some(completion) = async_ops::try_recv(&self.completion_rx) {
+            if self.settle_completion(completion) {
+                settled += 1;
+            }
+        }
+        settled
+    }
+
+    /// Settles one promise on the owning thread.
+    ///
+    /// The root is removed from the table before settling so user code run by
+    /// `Promise::resolve` (a thenable's `then`) cannot reenter the table; the
+    /// root stays alive on this stack frame until settling finishes.
+    fn settle_completion(&mut self, completion: OpCompletion) -> bool {
+        let OpCompletion { promise_id, result } = completion;
+        let root = match self.pending.try_borrow_mut() {
+            Ok(mut pending) => pending.take(promise_id),
+            Err(_) => None,
+        };
+        let Some(root) = root else {
+            return false;
+        };
+        let engine = self.vm.vm();
+        let promise = root.cell();
+        match result {
+            Ok(value) => {
+                let value = completion_value_to_value(engine, value);
+                promise.resolve(engine, value);
+            }
+            Err(error) => {
+                let reason = self.completion_error_to_value(engine, error);
+                promise.reject(engine, reason);
+            }
+        }
+        drop(root);
+        true
+    }
+
+    fn completion_error_to_value(&self, engine: &Vm, error: CompletionError) -> Value {
+        let (kind, message) = match error {
+            CompletionError::Type(message) => (ErrorKind::TypeError, message),
+            CompletionError::Range(message) => (ErrorKind::RangeError, message),
+            CompletionError::Message(message) => (ErrorKind::Error, message),
+        };
+        let realm = self.realm.cell();
+        Value::from_object(kind.create(engine, realm, Utf16String::from_utf8(&message)))
+    }
+
+    /// Formats a JavaScript value as a UTF-8 string.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`SinterError::Exception`] when `ToString` throws (for
+    /// example an object with a throwing `toString`).
+    pub fn value_to_string(&self, value: Value) -> Result<String, SinterError> {
+        let engine = self.vm.vm();
+        let utf16 = value
+            .to_utf16_string(engine)
+            .map_err(|throw| SinterError::exception(engine, throw.value()))?;
+        Ok(Utf16View::of_string(&utf16).to_utf8())
+    }
+
+    /// Runs `f` with exclusive access to the resource table.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`SinterError::OpStateBorrowed`] when called reentrantly from
+    /// inside an active op dispatch.
+    pub fn with_op_state<R>(&self, f: impl FnOnce(&mut OpState) -> R) -> Result<R, SinterError> {
+        let mut state = self
+            .op_state
+            .try_borrow_mut()
+            .map_err(|_| SinterError::OpStateBorrowed)?;
+        Ok(f(&mut state))
+    }
+
+    /// Removes a resource of type `T` from the table (`close(rid)`).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`SinterError::OpStateBorrowed`] when the table is borrowed.
+    pub fn take_resource<T: 'static>(&self, rid: u32) -> Result<Option<T>, SinterError> {
+        self.with_op_state(|state| state.take::<T>(rid))
+    }
+
+    /// Number of resources currently open.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`SinterError::OpStateBorrowed`] when the table is borrowed.
+    pub fn resource_count(&self) -> Result<usize, SinterError> {
+        self.with_op_state(|state| state.len())
+    }
+
+    /// Registered ops.
+    #[must_use]
+    pub fn ops(&self) -> &OpRegistry {
+        &self.ops
+    }
+
+    /// Names of registered extensions in registration order.
+    #[must_use]
+    pub fn extension_names(&self) -> &[&'static str] {
+        &self.extension_names
+    }
+
+    /// JIT mode the process is running with.
+    #[must_use]
+    pub fn jit_mode(&self) -> JitMode {
+        jit::active_mode()
+    }
+
+    /// Host event loop state (timers, unsupported-op counters).
+    #[must_use]
+    pub fn event_loop(&self) -> &EventLoop {
+        &self.event_loop
+    }
+
+    /// Borrows the underlying engine VM as a low-level escape hatch.
+    ///
+    /// # Safety contract (documentation only)
+    ///
+    /// The caller must not create GC roots or store handles that outlive this
+    /// runtime, and must not re-enter the host's op state while it is borrowed.
+    /// Prefer `eval_script` and extensions; this accessor is for tests and for
+    /// functionality that genuinely needs the raw engine.
+    #[must_use]
+    pub fn engine_vm(&self) -> &Vm {
+        self.vm.vm()
+    }
+}
+
+/// Converts a plain completion value into a JavaScript value on the owning
+/// thread.
+fn completion_value_to_value(engine: &Vm, value: CompletionValue) -> Value {
+    match value {
+        CompletionValue::Undefined => Value::UNDEFINED,
+        CompletionValue::Null => Value::NULL,
+        CompletionValue::Bool(true) => Value::TRUE,
+        CompletionValue::Bool(false) => Value::FALSE,
+        CompletionValue::Int(value) => Value::from_i32(value),
+        CompletionValue::Float(value) => Value::from_f64(value),
+        CompletionValue::String(value) => Value::from_string(PrimitiveString::create(
+            engine,
+            Utf16String::from_utf8(&value),
+        )),
+    }
+}
+
+impl std::fmt::Debug for RuntimeCore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeCore")
+            .field("extensions", &self.extension_names)
+            .field("ops", &self.ops.len())
+            .field("jit_mode", &self.jit_mode())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RuntimeCore {
+    fn drop(&mut self) {
+        // Realm initialization left the host execution context on the VM's
+        // stack; remove it before the context is freed in the field drops.
+        let _ = self.vm.vm().pop_execution_context();
+    }
+}

@@ -1,0 +1,453 @@
+//! Synchronous and asynchronous op definitions shared by extensions.
+//!
+//! An *op* is the only way JavaScript calls into the host. Ops are registered
+//! once by an [`crate::Extension`] and exposed to JavaScript as
+//! `Deno.core.ops.<name>`; the dispatch function receives exclusive access to
+//! the core's [`OpState`] and a typed view over the call arguments.
+//!
+//! # Contract
+//!
+//! * Dispatch runs on the VM's owning thread with the VM in a normal call
+//!   frame, so reading arguments and returning a value are safe.
+//! * Dispatch must not call back into JavaScript synchronously while the
+//!   `OpState` borrow is held. The runtime detects reentrancy with
+//!   `try_borrow_mut` and turns it into a JavaScript `Error` instead of a
+//!   panic.
+//! * Synchronous ops return [`OpResult::Sync`]. Asynchronous ops create a
+//!   pending promise with [`OpInvocation::create_pending_promise`], hand the
+//!   returned id (and a clone of [`OpInvocation::completion_sender`]) to the
+//!   work that will finish later, and return [`OpResult::Async`]. The runtime
+//!   settles the promise when a completion message is drained by
+//!   `poll_event_loop`, then drains microtasks.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use sinter_libjs::api::{ErrorKind, Promise, Throw, ThrowCompletionOr, Utf16View, Value, Vm};
+
+use crate::async_ops::{CompletionSender, PendingPromises};
+use crate::error::SinterError;
+use crate::state::OpState;
+
+/// Error returned by an op dispatch function or an argument conversion.
+///
+/// At the JS boundary these map to standard JavaScript errors:
+/// `TypeError`, `RangeError`, `Error`, or a rethrow of [`OpError::Thrown`].
+#[derive(Debug)]
+pub enum OpError {
+    /// A `TypeError` with the given message.
+    Type(String),
+    /// A `RangeError` with the given message.
+    Range(String),
+    /// A generic `Error` with the given message.
+    Internal(String),
+    /// The requested resource id is not in the table.
+    ResourceNotFound {
+        /// Requested id.
+        rid: u32,
+    },
+    /// The resource id exists but holds a different Rust type.
+    ResourceTypeMismatch {
+        /// Requested id.
+        rid: u32,
+    },
+    /// Rethrow a JavaScript value produced inside the op (for example by
+    /// calling `Function.prototype.call` on a JS callback).
+    Thrown(Value),
+}
+
+impl OpError {
+    /// Convenience constructor for [`OpError::Type`].
+    pub fn type_error(message: impl Into<String>) -> Self {
+        Self::Type(message.into())
+    }
+
+    /// Convenience constructor for [`OpError::Range`].
+    pub fn range_error(message: impl Into<String>) -> Self {
+        Self::Range(message.into())
+    }
+
+    /// Convenience constructor for [`OpError::Internal`].
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal(message.into())
+    }
+
+    /// Converts this op error into a JavaScript throw for `vm`.
+    ///
+    /// The returned error type is the engine's `ThrowCompletionOr`, so the
+    /// boundary function can `return` it directly.
+    pub fn into_throw<T>(self, vm: &Vm) -> ThrowCompletionOr<T> {
+        match self {
+            Self::Type(message) => vm.throw_completion_with_message(ErrorKind::TypeError, message),
+            Self::Range(message) => {
+                vm.throw_completion_with_message(ErrorKind::RangeError, message)
+            }
+            Self::Internal(message) => vm.throw_completion_with_message(ErrorKind::Error, message),
+            Self::ResourceNotFound { rid } => vm.throw_completion_with_message(
+                ErrorKind::TypeError,
+                format!("resource id {rid} is not open"),
+            ),
+            Self::ResourceTypeMismatch { rid } => vm.throw_completion_with_message(
+                ErrorKind::TypeError,
+                format!("resource id {rid} has an unexpected type"),
+            ),
+            Self::Thrown(value) => Err(Throw::new(value)),
+        }
+    }
+}
+
+impl fmt::Display for OpError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Type(message) => write!(formatter, "TypeError: {message}"),
+            Self::Range(message) => write!(formatter, "RangeError: {message}"),
+            Self::Internal(message) => write!(formatter, "Error: {message}"),
+            Self::ResourceNotFound { rid } => write!(formatter, "resource id {rid} is not open"),
+            Self::ResourceTypeMismatch { rid } => {
+                write!(formatter, "resource id {rid} has an unexpected type")
+            }
+            Self::Thrown(_) => formatter.write_str("op threw a JavaScript value"),
+        }
+    }
+}
+
+impl std::error::Error for OpError {}
+
+/// Result of dispatching an op.
+#[derive(Debug)]
+pub enum OpResult {
+    /// The op completed synchronously with a JavaScript value.
+    Sync(Value),
+    /// The op started asynchronous work and registered a pending promise with
+    /// [`OpInvocation::create_pending_promise`].
+    ///
+    /// The boundary returns that promise to JavaScript. Settlement happens on
+    /// the owning thread when the completion message posted through
+    /// [`OpInvocation::completion_sender`] is drained by
+    /// `RuntimeCore::poll_event_loop`.
+    Async {
+        /// Identifier of the pending promise registered with the runtime.
+        promise_id: u32,
+    },
+}
+
+/// Type of an op dispatch function.
+pub type OpDispatch = fn(&mut OpState, &mut OpInvocation<'_>) -> Result<OpResult, OpError>;
+
+/// Static description of one op.
+#[derive(Clone, Copy, Debug)]
+pub struct OpDescriptor {
+    /// Name exposed under `Deno.core.ops.<name>`.
+    pub name: &'static str,
+    /// Whether the op returns a promise instead of an immediate value.
+    pub is_async: bool,
+    /// Dispatch function.
+    pub dispatch: OpDispatch,
+}
+
+impl OpDescriptor {
+    /// Creates a descriptor with explicit async flag.
+    #[must_use]
+    pub const fn new(name: &'static str, is_async: bool, dispatch: OpDispatch) -> Self {
+        Self {
+            name,
+            is_async,
+            dispatch,
+        }
+    }
+
+    /// Creates a synchronous op descriptor.
+    #[must_use]
+    pub const fn sync(name: &'static str, dispatch: OpDispatch) -> Self {
+        Self::new(name, false, dispatch)
+    }
+
+    /// Creates an asynchronous op descriptor.
+    #[must_use]
+    pub const fn asynchronous(name: &'static str, dispatch: OpDispatch) -> Self {
+        Self::new(name, true, dispatch)
+    }
+}
+
+/// Typed view over the arguments of one op call.
+///
+/// Conversions that run user code (`ToString`, `ToNumber`) can throw; they
+/// return [`OpError`] so the op can propagate the failure unchanged.
+pub struct OpInvocation<'a> {
+    vm: &'a Vm,
+    name: &'static str,
+    pending: Option<&'a mut PendingPromises>,
+    completions: &'a CompletionSender,
+}
+
+impl<'a> OpInvocation<'a> {
+    /// Creates a view for `name` against the currently running call frame.
+    pub(crate) fn new(
+        vm: &'a Vm,
+        name: &'static str,
+        pending: Option<&'a mut PendingPromises>,
+        completions: &'a CompletionSender,
+    ) -> Self {
+        Self {
+            vm,
+            name,
+            pending,
+            completions,
+        }
+    }
+
+    /// Creates a pending promise for asynchronous work and returns its
+    /// monotonically increasing id.
+    ///
+    /// The promise itself is returned to JavaScript by returning
+    /// [`OpResult::Async`] with the same id. Call this from the op dispatch
+    /// function before returning; settlement from another thread is done with
+    /// [`CompletionSender`].
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`OpError::Internal`] when there is no running realm or the
+    /// runtime's pending-promise table is no longer available (for example,
+    /// after the runtime has been dropped).
+    pub fn create_pending_promise(&mut self) -> Result<u32, OpError> {
+        let realm = self
+            .vm
+            .current_realm()
+            .ok_or_else(|| OpError::internal("no current realm for an async op"))?;
+        let Some(pending) = self.pending.as_deref_mut() else {
+            return Err(OpError::internal(
+                "pending promise table is unavailable (runtime already dropped?)",
+            ));
+        };
+        let promise = Promise::create(self.vm, realm);
+        Ok(pending.register(promise))
+    }
+
+    /// Handle for settling promises created by this (or any) async op later,
+    /// from the owning thread or another thread.
+    #[must_use]
+    pub fn completion_sender(&self) -> &CompletionSender {
+        self.completions
+    }
+
+    /// Name of the op being invoked.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Underlying engine VM, for ops that need to allocate JavaScript values
+    /// or objects.
+    #[must_use]
+    pub fn vm(&self) -> &'a Vm {
+        self.vm
+    }
+
+    /// Number of arguments actually passed by JavaScript.
+    #[must_use]
+    pub fn argument_count(&self) -> usize {
+        self.vm.argument_count()
+    }
+
+    /// Argument at `index`, or `undefined` when missing.
+    #[must_use]
+    pub fn arg(&self, index: usize) -> Value {
+        self.vm.argument(index)
+    }
+
+    /// The `this` value of the call.
+    #[must_use]
+    pub fn this_value(&self) -> Value {
+        self.vm.this_value()
+    }
+
+    /// Converts argument `index` to an `i32`.
+    pub fn arg_i32(&self, index: usize) -> Result<i32, OpError> {
+        self.arg(index)
+            .to_i32(self.vm)
+            .map_err(|throw| OpError::Thrown(throw.value()))
+    }
+
+    /// Converts argument `index` to a `u32`.
+    pub fn arg_u32(&self, index: usize) -> Result<u32, OpError> {
+        self.arg(index)
+            .to_u32(self.vm)
+            .map_err(|throw| OpError::Thrown(throw.value()))
+    }
+
+    /// Converts argument `index` to an `f64`.
+    pub fn arg_f64(&self, index: usize) -> Result<f64, OpError> {
+        self.arg(index)
+            .to_double(self.vm)
+            .map_err(|throw| OpError::Thrown(throw.value()))
+    }
+
+    /// Converts argument `index` to a boolean (`ToBoolean`, never throws).
+    #[must_use]
+    pub fn arg_bool(&self, index: usize) -> bool {
+        self.arg(index).to_boolean()
+    }
+
+    /// Converts argument `index` to a UTF-8 string (`ToString`).
+    pub fn arg_string(&self, index: usize) -> Result<String, OpError> {
+        let utf16 = self
+            .arg(index)
+            .to_utf16_string(self.vm)
+            .map_err(|throw| OpError::Thrown(throw.value()))?;
+        Ok(Utf16View::of_string(&utf16).to_utf8())
+    }
+
+    /// Converts argument `index` to a string, treating `undefined` as `None`.
+    pub fn arg_optional_string(&self, index: usize) -> Result<Option<String>, OpError> {
+        let value = self.arg(index);
+        if value.is_undefined() {
+            return Ok(None);
+        }
+        let utf16 = value
+            .to_utf16_string(self.vm)
+            .map_err(|throw| OpError::Thrown(throw.value()))?;
+        Ok(Some(Utf16View::of_string(&utf16).to_utf8()))
+    }
+}
+
+/// Table of registered ops for one runtime core.
+#[derive(Default)]
+pub struct OpRegistry {
+    descriptors: Vec<OpDescriptor>,
+    index: HashMap<&'static str, usize>,
+}
+
+impl OpRegistry {
+    /// Creates an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers one op.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name is empty or already registered; the registry is
+    /// left unchanged on failure.
+    pub fn register(&mut self, descriptor: OpDescriptor) -> Result<usize, SinterError> {
+        self.register_all(std::iter::once(descriptor))
+            .map(|indices| indices[0])
+    }
+
+    /// Registers a batch atomically: either every op is added or none is.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an empty name, a duplicate within the batch, or a name that is
+    /// already registered.
+    pub fn register_all(
+        &mut self,
+        descriptors: impl IntoIterator<Item = OpDescriptor>,
+    ) -> Result<Vec<usize>, SinterError> {
+        let batch: Vec<OpDescriptor> = descriptors.into_iter().collect();
+        let mut seen: HashMap<&'static str, ()> = HashMap::with_capacity(batch.len());
+        for descriptor in &batch {
+            if descriptor.name.is_empty() {
+                return Err(SinterError::EmptyOpName);
+            }
+            if self.index.contains_key(descriptor.name) || seen.contains_key(descriptor.name) {
+                return Err(SinterError::DuplicateOp {
+                    op: descriptor.name,
+                });
+            }
+            seen.insert(descriptor.name, ());
+        }
+        let mut indices = Vec::with_capacity(batch.len());
+        for descriptor in batch {
+            let index = self.descriptors.len();
+            self.index.insert(descriptor.name, index);
+            self.descriptors.push(descriptor);
+            indices.push(index);
+        }
+        Ok(indices)
+    }
+
+    /// Looks up an op by name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&OpDescriptor> {
+        let &index = self.index.get(name)?;
+        self.descriptors.get(index)
+    }
+
+    /// Looks up an op by registration index.
+    #[must_use]
+    pub fn get_by_index(&self, index: usize) -> Option<&OpDescriptor> {
+        self.descriptors.get(index)
+    }
+
+    /// All descriptors in registration order.
+    #[must_use]
+    pub fn descriptors(&self) -> &[OpDescriptor] {
+        &self.descriptors
+    }
+
+    /// Number of registered ops.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.descriptors.len()
+    }
+
+    /// Whether no op is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.descriptors.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop(_: &mut OpState, _: &mut OpInvocation<'_>) -> Result<OpResult, OpError> {
+        Ok(OpResult::Sync(Value::UNDEFINED))
+    }
+
+    #[test]
+    fn register_lookup_and_order() {
+        let mut registry = OpRegistry::new();
+        assert!(registry.is_empty());
+        let a = registry.register(OpDescriptor::sync("op_a", noop)).unwrap();
+        let b = registry
+            .register(OpDescriptor::asynchronous("op_b", noop))
+            .unwrap();
+        assert_eq!((a, b), (0, 1));
+        assert_eq!(registry.get("op_a").unwrap().name, "op_a");
+        assert!(registry.get("op_b").unwrap().is_async);
+        assert_eq!(registry.get_by_index(1).unwrap().name, "op_b");
+        assert_eq!(registry.descriptors().len(), 2);
+        assert!(registry.get("missing").is_none());
+    }
+
+    #[test]
+    fn duplicate_and_empty_names_are_rejected_atomically() {
+        let mut registry = OpRegistry::new();
+        registry.register(OpDescriptor::sync("op_a", noop)).unwrap();
+
+        let err = registry
+            .register(OpDescriptor::sync("op_a", noop))
+            .unwrap_err();
+        assert!(matches!(err, SinterError::DuplicateOp { op: "op_a" }));
+        assert_eq!(registry.len(), 1);
+
+        let err = registry
+            .register_all([
+                OpDescriptor::sync("op_new", noop),
+                OpDescriptor::sync("op_new", noop),
+            ])
+            .unwrap_err();
+        assert!(matches!(err, SinterError::DuplicateOp { op: "op_new" }));
+        // Atomic: nothing from the failed batch was added.
+        assert!(registry.get("op_new").is_none());
+        assert_eq!(registry.len(), 1);
+
+        let err = registry.register(OpDescriptor::sync("", noop)).unwrap_err();
+        assert!(matches!(err, SinterError::EmptyOpName));
+        assert_eq!(registry.len(), 1);
+    }
+}

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/sinter-libjs", "crates/sinter-core"]
+default-members = ["crates/sinter-libjs", "crates/sinter-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+license = "MIT"
+repository = "https://github.com/sinter-js/sinter"
+
+[workspace.dependencies]
+libjs-sys-upstream = { package = "libjs-sys", git = "https://github.com/tukijs/libjs-sys", rev = "7d709881ba8c2a2b83aa6d7b61527dce5500746b" }
+thiserror = "=2.0.18"
+
+# Deliberate: the pinned LibJS engine is a very large dependency tree and the
+# workspace disk budget is small. Workspace crates still get diagnostics.
+[profile.dev]
+debug = 0
