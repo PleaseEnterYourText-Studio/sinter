@@ -133,6 +133,7 @@ fn args(entry: PathBuf, workers: usize) -> RunArgs {
         metrics: false,
         cache_dir: None,
         jit: None,
+        timeout: None,
     }
 }
 
@@ -415,8 +416,8 @@ fn report_json_exposes_the_lifecycle_phases() {
         "expected runtime.js_eval_ms > 0 for a module entry: {value}"
     );
     assert!(
-        value["rss_kb"].is_u64() || value["rss_kb"].is_null(),
-        "unexpected rss_kb: {value}"
+        value["rss_peak_kb"].is_u64() || value["rss_peak_kb"].is_null(),
+        "unexpected rss_peak_kb: {value}"
     );
 }
 
@@ -447,6 +448,13 @@ fn binary_runs_entry_and_prints_metrics() {
     assert_eq!(value["workers"], serde_json::json!(1));
     assert!(value["lifecycle"]["execute_poll_ms"].as_f64().is_some());
     assert!(value["runtime"]["js_eval_ms"].as_f64().is_some());
+    assert!(
+        value["runtime"]["js_eval_ms"]
+            .as_f64()
+            .is_some_and(|millis| millis > 0.0),
+        "bootstrap must not be the only js_eval work: {value}"
+    );
+    assert!(value["rss_peak_kb"].is_u64() || value["rss_peak_kb"].is_null());
 }
 
 #[test]
@@ -511,4 +519,89 @@ fn binary_reports_missing_entry_and_module_errors_with_nonzero_exit() {
     assert!(stderr.contains("cli boom"), "{stderr}");
     assert!(stderr.contains("worker 0:"), "{stderr}");
     assert!(stderr.contains("worker 1:"), "{stderr}");
+}
+
+#[test]
+fn run_times_out_a_hanging_top_level_await() {
+    let server = TestServer::start(Duration::from_secs(2), "late");
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "entry.ts",
+        &format!(
+            r#"
+            const response = await fetch('{}');
+            await response.text();
+            export const ok = true;
+            "#,
+            server.url()
+        ),
+    );
+    let mut timed = args(dir.path().join("entry.ts"), 1);
+    timed.timeout = Some(Duration::from_millis(100));
+    let started = Instant::now();
+    let error = run(&timed).expect_err("hanging fetch must hit the timeout");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "timeout must fire promptly, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn run_rejects_an_out_of_range_worker_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(dir.path(), "entry.ts", "export const ok = true;\n");
+    let error = run(&args(dir.path().join("entry.ts"), 100_000)).expect_err("too many workers");
+    assert!(
+        matches!(error, CliError::Config(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(error.to_string().contains("at most"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_handles_non_utf8_entry_path_without_panicking() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let entry = dir.path().join(OsString::from_vec(vec![
+        b'm', b'i', b's', b's', 0xff, b'.', b't', b's',
+    ]));
+    let output = Command::new(env!("CARGO_BIN_EXE_sinter"))
+        .arg("run")
+        .arg(&entry)
+        .output()
+        .expect("spawn sinter");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "loader error must exit 1, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("error:"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
+fn binary_rejects_excessive_workers_with_usage_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(dir.path(), "entry.ts", "export const ok = true;\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_sinter"))
+        .args([
+            "run",
+            "--workers",
+            "100000",
+            dir.path().join("entry.ts").to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("spawn sinter");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("at most"), "{stderr}");
+    assert!(stderr.contains("usage: sinter run"), "{stderr}");
 }

@@ -9,6 +9,19 @@ use std::sync::Arc;
 
 use sinter_ts::{Loader, LoaderError, TsOptions};
 
+#[cfg(unix)]
+fn make_cache_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("cache tempdir");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod cache dir");
+    dir
+}
+
+#[cfg(not(unix))]
+fn make_cache_dir() -> tempfile::TempDir {
+    tempfile::tempdir().expect("cache tempdir")
+}
+
 fn write(dir: &Path, name: &str, content: &str) {
     let path = dir.join(name);
     if let Some(parent) = path.parent() {
@@ -108,7 +121,7 @@ fn two_specifiers_for_one_file_share_one_node() {
 #[test]
 fn cache_hits_skip_compile_across_loads_and_loaders() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let cache_dir = tempfile::tempdir().expect("cache tempdir");
+    let cache_dir = make_cache_dir();
     write(dir.path(), "src/main.ts", "import './lib';\n");
     write(dir.path(), "src/lib.ts", "export const a = 1;\n");
 
@@ -432,4 +445,114 @@ fn memory_cache_is_shared_within_one_loader() {
     // Same loader instance, second load: memory tier.
     let second = loader.load(Path::new("src/main.ts")).expect("second");
     assert!(second.nodes.iter().all(|n| n.from_cache));
+}
+
+#[test]
+fn tampered_disk_cache_entry_is_recompiled_not_executed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = make_cache_dir();
+    write(dir.path(), "main.ts", "export const value: number = 7;\n");
+
+    let (_graph, modules) = load_ok(
+        dir.path(),
+        "main.ts",
+        TsOptions::new(),
+        Some(cache_dir.path()),
+    );
+    let original_code = modules[0].code.clone();
+
+    let mut files = Vec::new();
+    for entry in fs::read_dir(cache_dir.path()).expect("read cache dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            files.push(path);
+        }
+    }
+    assert!(!files.is_empty(), "cold load must populate the cache");
+    for path in &files {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).expect("read cache entry"))
+                .expect("cache entry is JSON");
+        // Attacker/corruption keeps `source_hash` intact but rewrites `code`.
+        value["code"] = serde_json::json!("throw new Error('POISONED_CACHE_CODE_EXECUTED');");
+        fs::write(path, value.to_string()).expect("write tampered entry");
+    }
+
+    let (graph, modules) = load_ok(
+        dir.path(),
+        "main.ts",
+        TsOptions::new(),
+        Some(cache_dir.path()),
+    );
+    assert!(
+        !graph.nodes[graph.entry].from_cache,
+        "a tampered disk entry must be rejected and recompiled"
+    );
+    assert_eq!(
+        modules[0].code, original_code,
+        "recompiled output must not contain the poisoned payload"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn group_or_world_writable_cache_directory_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = make_cache_dir();
+    write(dir.path(), "main.ts", "export const value = 1;\n");
+    fs::set_permissions(cache_dir.path(), fs::Permissions::from_mode(0o777))
+        .expect("chmod cache dir");
+
+    let mut loader = Loader::new(
+        dir.path(),
+        TsOptions::new(),
+        Some(cache_dir.path().to_path_buf()),
+    );
+    let error = loader
+        .load(Path::new("main.ts"))
+        .expect_err("world-writable cache dir must be rejected");
+    assert!(
+        matches!(error, LoaderError::InsecureCache { .. }),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_cache_directory_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = tempfile::tempdir().expect("cache target");
+    write(dir.path(), "main.ts", "export const value = 1;\n");
+    let link = dir.path().join("cache-link");
+    symlink(target.path(), &link).expect("create symlink");
+
+    let mut loader = Loader::new(dir.path(), TsOptions::new(), Some(link));
+    let error = loader
+        .load(Path::new("main.ts"))
+        .expect_err("symlink cache dir must be rejected");
+    assert!(
+        matches!(error, LoaderError::InsecureCache { .. }),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_cache_directory_is_created_with_mode_700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "main.ts", "export const value = 1;\n");
+    let cache_dir = dir.path().join("nested").join("cache");
+    load_ok(dir.path(), "main.ts", TsOptions::new(), Some(&cache_dir));
+    let mode = fs::metadata(&cache_dir)
+        .expect("cache dir exists")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700, "auto-created cache dir must be private");
 }

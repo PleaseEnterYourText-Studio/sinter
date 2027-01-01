@@ -13,9 +13,20 @@
 //! A key therefore identifies *exactly one* compiled output, which is why
 //! `./a` and `./a.ts` (both resolving to the same canonical file) share one
 //! cache slot instead of compiling twice.
+//!
+//! # Disk-cache trust boundary
+//!
+//! The disk tier is only used with a private directory: `prepare` rejects a
+//! cache directory that is a symbolic link, not a directory, or group/world
+//! writable, and creates missing directories with mode 0700. Disk entries are
+//! re-verified on read (`canonical_path`, `source_hash` and `code_hash`), and
+//! writes go through a `0600` `O_NOFOLLOW` temporary file followed by an
+//! atomic rename, so a tampered or partially written entry is never executed.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +44,9 @@ pub struct CompiledModule {
     pub canonical_path: PathBuf,
     /// SHA-256 of the source text (hex), for diagnostics and cache auditing.
     pub source_hash: String,
+    /// SHA-256 of [`CompiledModule::code`] (hex); verified on every disk read
+    /// so a corrupted or tampered cache entry is recompiled instead of run.
+    pub code_hash: String,
     /// JavaScript output after type erasure.
     pub code: String,
     /// Source map JSON when source maps were requested, else `None`.
@@ -66,16 +80,54 @@ impl Cache {
         }
     }
 
+    /// Verifies and, if missing, creates the private disk-cache directory.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`LoaderError::InsecureCache`] when the directory is a
+    /// symbolic link, not a directory, or group/world writable, and with
+    /// [`LoaderError::Io`] for filesystem errors.
+    pub(crate) fn prepare(&self) -> Result<(), LoaderError> {
+        let Some(dir) = self.disk_dir.as_ref() else {
+            return Ok(());
+        };
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => verify_cache_dir(dir, &meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                create_private_dir(dir)?;
+                let meta = std::fs::symlink_metadata(dir).map_err(|source| LoaderError::Io {
+                    path: dir.clone(),
+                    source,
+                })?;
+                verify_cache_dir(dir, &meta)
+            }
+            Err(source) => Err(LoaderError::Io {
+                path: dir.clone(),
+                source,
+            }),
+        }
+    }
+
     /// Looks up `key`; on a memory miss with a disk tier, tries the disk.
-    pub(crate) fn get(&self, key: &str, source: &str) -> Option<Arc<CompiledModule>> {
+    pub(crate) fn get(
+        &self,
+        key: &str,
+        canonical_path: &Path,
+        source: &str,
+    ) -> Option<Arc<CompiledModule>> {
         if let Some(hit) = self.memory.lock().expect("cache mutex poisoned").get(key) {
             return Some(Arc::clone(hit));
         }
         let disk_hit = self.get_disk(key)?;
-        // Validate that the disk entry really corresponds to this input. The
-        // key already hashes path+content+options; the check also catches a
+        // Validate that the disk entry really corresponds to this input and
+        // that its code was not altered. The key already hashes
+        // path+content+options; these checks also catch a modified or
         // corrupted file sitting under the right name.
-        if disk_hit.source_hash == sha256_hex(&[source.as_bytes()]) {
+        let code_hash = sha256_hex(&[disk_hit.code.as_bytes()]);
+        if disk_hit.canonical_path == canonical_path
+            && disk_hit.source_hash == sha256_hex(&[source.as_bytes()])
+            && disk_hit.code_hash == code_hash
+        {
             let module = Arc::new(disk_hit);
             self.memory
                 .lock()
@@ -103,17 +155,12 @@ impl Cache {
     /// fatal I/O) but never lose the compiled output.
     pub(crate) fn store(&self, key: &str, module: CompiledModule) -> Result<(), LoaderError> {
         if let Some(path) = self.disk_path(key) {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|source| LoaderError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-            }
+            self.prepare()?;
             let json = serde_json::to_string(&module).map_err(|_| LoaderError::CacheWrite {
                 path: path.clone(),
                 message: "serialization failed".to_owned(),
             })?;
-            std::fs::write(&path, json).map_err(|source| LoaderError::Io { path, source })?;
+            write_atomic(&path, &json)?;
         }
         self.memory
             .lock()
@@ -121,4 +168,105 @@ impl Cache {
             .insert(key.to_owned(), Arc::new(module));
         Ok(())
     }
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), LoaderError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|source| LoaderError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(|source| LoaderError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn verify_cache_dir(dir: &Path, meta: &std::fs::Metadata) -> Result<(), LoaderError> {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.file_type().is_symlink() {
+        return Err(LoaderError::InsecureCache {
+            path: dir.to_path_buf(),
+            message: "cache directory must not be a symbolic link".to_owned(),
+        });
+    }
+    if !meta.is_dir() {
+        return Err(LoaderError::InsecureCache {
+            path: dir.to_path_buf(),
+            message: "cache path is not a directory".to_owned(),
+        });
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(LoaderError::InsecureCache {
+            path: dir.to_path_buf(),
+            message: format!(
+                "directory mode {mode:o} is group/world writable; use a private directory (chmod 700)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_cache_dir(dir: &Path, meta: &std::fs::Metadata) -> Result<(), LoaderError> {
+    if !meta.is_dir() {
+        return Err(LoaderError::InsecureCache {
+            path: dir.to_path_buf(),
+            message: "cache path is not a directory".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, json: &str) -> Result<(), LoaderError> {
+    let Some(parent) = path.parent() else {
+        return Err(LoaderError::CacheWrite {
+            path: path.to_path_buf(),
+            message: "cache entry path has no parent directory".to_owned(),
+        });
+    };
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().map_or_else(
+        || "entry".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{sequence}.tmp",
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&temp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)
+    })();
+    if let Err(source) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(LoaderError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
 }

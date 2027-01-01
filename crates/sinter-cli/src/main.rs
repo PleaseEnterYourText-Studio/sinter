@@ -2,11 +2,13 @@
 
 use std::process::ExitCode;
 
-use sinter_cli::{Invocation, USAGE, parse_args, report_json, run};
+use sinter_cli::{Invocation, USAGE, parse_args_os, report_json, run};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    match parse_args(args) {
+    // `args_os` keeps non-UTF-8 entry paths intact instead of panicking in
+    // `std::env::args`.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    match parse_args_os(args) {
         Ok(Invocation::Help) => {
             println!("{USAGE}");
             ExitCode::SUCCESS

@@ -37,7 +37,7 @@ use sinter_node_lite::NodeLiteExtension;
 use sinter_ts::{Loader, LoaderError, ModuleGraph, TsOptions};
 use sinter_web::WebExtension;
 
-use crate::args::RunArgs;
+use crate::args::{MAX_WORKERS, RunArgs};
 
 /// Name of the JS builtin resolver exposed by `sinter-node-lite`.
 ///
@@ -130,9 +130,10 @@ pub struct RunReport {
     /// Sum of all workers' task-level `RuntimeMetrics` (same phase names as
     /// `RuntimeCore::metrics`, kept separate from the lifecycle durations).
     pub runtime_metrics: RuntimeMetrics,
-    /// Process resident set size (kB) sampled after all workers joined, read
-    /// from `/proc/self/status` on Linux; `None` when unavailable.
-    pub rss_kb: Option<u64>,
+    /// Process peak resident set size (kB, `VmHWM`) read from
+    /// `/proc/self/status` on Linux after all workers joined; `None` when
+    /// unavailable.
+    pub rss_peak_kb: Option<u64>,
     /// Per-worker breakdown in worker-index order.
     pub per_worker: Vec<WorkerReport>,
 }
@@ -146,8 +147,8 @@ pub struct RunReport {
 ///   `teardown_reclaim_ms` (the three worker phases are summed over workers);
 /// * `runtime` — summed task-level `RuntimeMetrics`:
 ///   `queue_wait_ms`, `op_marshal_ms`, `js_eval_ms`, `microtask_drain_ms`;
-/// * `rss_kb` — process RSS sampled after the workers joined (`null` when
-///   unavailable).
+/// * `rss_peak_kb` — process peak RSS (`VmHWM`) read after the workers joined
+///   (`null` when unavailable).
 ///
 /// All durations are milliseconds with sub-microsecond precision.
 #[must_use]
@@ -166,16 +167,20 @@ pub fn report_json(report: &RunReport) -> String {
             "js_eval_ms": millis(report.runtime_metrics.js_eval),
             "microtask_drain_ms": millis(report.runtime_metrics.microtask_drain),
         },
-        "rss_kb": report.rss_kb,
+        "rss_peak_kb": report.rss_peak_kb,
     });
     body.to_string()
 }
 
-/// Process resident set size in kB, read from `/proc/self/status` on Linux.
-fn process_rss_kb() -> Option<u64> {
+/// Process peak resident set size in kB (`VmHWM`), read from
+/// `/proc/self/status` on Linux.
+///
+/// `VmHWM` is the kernel-tracked high-water mark of the resident set, so it
+/// captures worker peaks even though it is sampled after they joined.
+fn process_rss_peak_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     status.lines().find_map(|line| {
-        let rest = line.strip_prefix("VmRSS:")?;
+        let rest = line.strip_prefix("VmHWM:")?;
         let value = rest.split_whitespace().next()?;
         value.parse().ok()
     })
@@ -199,9 +204,20 @@ pub fn run(args: &RunArgs) -> Result<RunReport, CliError> {
             "`--workers` must be at least 1".to_owned(),
         ));
     }
+    if args.workers > MAX_WORKERS {
+        return Err(CliError::Config(format!(
+            "`--workers` must be at most {MAX_WORKERS}"
+        )));
+    }
 
     let jit_mode = args.jit.unwrap_or_else(JitMode::from_env);
-    let runtime_options = RuntimeOptions::new().with_jit(jit_mode);
+    // Freeze the process-wide JIT mode on the main thread before any worker
+    // thread exists, so `LIBJS_JIT` is written while the process is still
+    // single-threaded.
+    let runtime_options = RuntimeOptions::new()
+        .with_jit(jit_mode)
+        .prepare()
+        .map_err(|error| CliError::Config(format!("failed to configure JIT mode: {error}")))?;
 
     let resolve_start = Instant::now();
     let root = std::env::current_dir().map_err(|source| CliError::Io {
@@ -212,26 +228,37 @@ pub fn run(args: &RunArgs) -> Result<RunReport, CliError> {
     let resolve_transpile = resolve_start.elapsed();
 
     let workers = args.workers;
-    let outcomes = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|index| {
+    let timeout = args.timeout;
+    let outcomes = std::thread::scope(
+        |scope| -> Result<Vec<Result<WorkerReport, String>>, CliError> {
+            let mut handles = Vec::with_capacity(workers);
+            for index in 0..workers {
                 let graph = &host_graph;
-                let handle = scope.spawn(move || worker_main(index, graph, runtime_options));
-                (index, handle)
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|(index, handle)| {
-                handle.join().unwrap_or_else(|payload| {
-                    Err(format!(
-                        "worker {index}: panicked: {}",
-                        panic_message(payload.as_ref())
-                    ))
+                let handle = std::thread::Builder::new()
+                    .name(format!("sinter-worker-{index}"))
+                    .spawn_scoped(scope, move || {
+                        worker_main(index, graph, runtime_options, timeout)
+                    })
+                    .map_err(|source| CliError::Io {
+                        context: "spawn a worker thread",
+                        source,
+                    })?;
+                handles.push(handle);
+            }
+            Ok(handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|payload| {
+                        Err(format!(
+                            "worker {index}: panicked: {}",
+                            panic_message(payload.as_ref())
+                        ))
+                    })
                 })
-            })
-            .collect::<Vec<Result<WorkerReport, String>>>()
-    });
+                .collect())
+        },
+    )?;
 
     let mut failures = Vec::new();
     let mut reports = Vec::new();
@@ -252,7 +279,7 @@ pub fn run(args: &RunArgs) -> Result<RunReport, CliError> {
         execute_poll: Duration::ZERO,
         teardown_reclaim: Duration::ZERO,
         runtime_metrics: RuntimeMetrics::default(),
-        rss_kb: process_rss_kb(),
+        rss_peak_kb: process_rss_peak_kb(),
         per_worker: reports,
     };
     for worker in &report.per_worker {
@@ -305,6 +332,7 @@ fn worker_main(
     index: usize,
     graph: &HostModuleGraph,
     options: RuntimeOptions,
+    timeout: Option<Duration>,
 ) -> Result<WorkerReport, String> {
     let init_start = Instant::now();
     let mut core = match RuntimeCore::with_options(options) {
@@ -324,9 +352,12 @@ fn worker_main(
         ));
     }
     let init_bootstrap = init_start.elapsed();
+    // Discard bootstrap metrics so `runtime.*` reports only the execution
+    // phase (matching `execute_poll`, not `init_bootstrap`).
+    let _bootstrap_metrics = core.take_metrics();
 
     let execute_start = Instant::now();
-    let outcome = execute_graph(&mut core, graph);
+    let outcome = execute_graph(&mut core, graph, timeout);
     let execute_poll = execute_start.elapsed();
     let runtime_metrics = core.take_metrics();
 
@@ -346,10 +377,23 @@ fn worker_main(
 
 /// Evaluates the module graph and drains asynchronous work started at module
 /// top level until no pending async-op promises remain.
-fn execute_graph(core: &mut RuntimeCore, graph: &HostModuleGraph) -> Result<(), SinterError> {
-    let _entry_namespace = core.eval_module_graph(
+fn execute_graph(
+    core: &mut RuntimeCore,
+    graph: &HostModuleGraph,
+    timeout: Option<Duration>,
+) -> Result<(), SinterError> {
+    let deadline = timeout.and_then(|limit| Instant::now().checked_add(limit));
+    let remaining = |deadline: Option<Instant>| {
+        deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    };
+    if remaining(deadline).is_some_and(|left| left.is_zero()) {
+        return Err(timeout_error());
+    }
+    let eval_timeout = remaining(deadline);
+    let _entry_namespace = core.eval_module_graph_with_timeout(
         graph,
         BuiltinModules::JsFunction(NODE_LITE_BUILTIN_RESOLVER),
+        eval_timeout,
     )?;
 
     // Top-level awaits are already resolved by `eval_module_graph`; this loop
@@ -359,18 +403,32 @@ fn execute_graph(core: &mut RuntimeCore, graph: &HostModuleGraph) -> Result<(), 
         if core.pending_promise_count() == 0 {
             break;
         }
+        if remaining(deadline).is_some_and(|left| left.is_zero()) {
+            return Err(timeout_error());
+        }
         let report = core.poll_event_loop();
         if core.pending_promise_count() == 0 {
             break;
         }
         if report.is_idle() {
-            std::thread::sleep(Duration::from_millis(1));
-        } else {
-            std::thread::yield_now();
+            let mut wait = Duration::from_millis(50);
+            if let Some(left) = remaining(deadline) {
+                wait = wait.min(left);
+                if wait.is_zero() {
+                    return Err(timeout_error());
+                }
+            }
+            core.wait_for_progress(wait);
         }
     }
     core.drain_microtasks();
     Ok(())
+}
+
+fn timeout_error() -> SinterError {
+    SinterError::Timeout {
+        message: "execution did not settle before the configured timeout".to_owned(),
+    }
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {

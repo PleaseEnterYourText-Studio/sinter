@@ -707,3 +707,35 @@ fn entry_namespace_is_a_module_namespace_object() {
         .expect("graph evaluates");
     assert!(namespace.is_object());
 }
+
+#[test]
+fn top_level_await_timeout_is_reported_and_runtime_recovers() {
+    let mut core = runtime();
+    core.register_extension(AsyncExtension)
+        .expect("register async extension");
+    let graph = HostModuleGraph {
+        entry: 0,
+        modules: vec![module(
+            "tla-timeout.js",
+            "await later(500); export const never = true;",
+            &[],
+            vec![],
+            &[],
+        )],
+    };
+    let error = core
+        .eval_module_graph_with_timeout(
+            &graph,
+            BuiltinModules::Unavailable,
+            Some(std::time::Duration::from_millis(30)),
+        )
+        .expect_err("hanging top-level await must time out");
+    match error {
+        SinterError::Timeout { message } => {
+            assert!(message.contains("did not settle"), "{message}");
+            assert!(message.contains("tla-timeout.js"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(eval_string(&mut core, "'usable'"), "usable");
+}

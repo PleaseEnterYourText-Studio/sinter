@@ -91,8 +91,9 @@ impl Loader {
     ///
     /// `cache_dir` enables the disk tier: compiled modules are stored as JSON
     /// keyed by `(canonical_path, content hash, compiler fingerprint)`, so a
-    /// cold start skips parse and transform. A missing directory is created
-    /// on the first write.
+    /// cold start skips parse and transform. The directory must be private
+    /// (not group/world writable, not a symlink); a missing directory is
+    /// created with mode 0700. See `cache.rs` for the trust boundary.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>, options: TsOptions, cache_dir: Option<PathBuf>) -> Self {
         Self {
@@ -124,6 +125,7 @@ impl Loader {
     /// dynamic specifiers, unresolvable specifiers, dependency cycles, and
     /// parse/transform errors — always with the failing module named.
     pub fn load(&mut self, entry: &Path) -> Result<ModuleGraph, LoaderError> {
+        self.cache.prepare()?;
         let entry_path = self.resolve_entry(entry)?;
 
         let mut builder = Builder {
@@ -240,7 +242,7 @@ impl Loader {
             source,
         })?;
         let key = cache_key(path, &source, &self.options);
-        if let Some(hit) = self.cache.get(&key, &source) {
+        if let Some(hit) = self.cache.get(&key, path, &source) {
             let module = (*hit).clone();
             return Ok((module, true));
         }
@@ -275,6 +277,7 @@ impl Loader {
         let module = CompiledModule {
             canonical_path: path.to_path_buf(),
             source_hash: sha256_hex(&[source.as_bytes()]),
+            code_hash: sha256_hex(&[compiled.code.as_bytes()]),
             code: compiled.code,
             source_map: compiled.source_map,
             dependencies: compiled

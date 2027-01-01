@@ -21,8 +21,8 @@
 //! VM. The field declaration order in [`RuntimeCore`] encodes the required drop
 //! order; do not reorder fields without re-checking `Drop`.
 
-use crossbeam_channel::Receiver;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -36,12 +36,13 @@ use sinter_libjs::api::{
 use sinter_libjs::jit::{self, JitMode};
 
 use crate::async_ops::{
-    self, CompletionError, CompletionSender, CompletionValue, OpCompletion, PendingPromises,
+    self, CompletionError, CompletionReceiver, CompletionSender, CompletionValue, OpCompletion,
+    PendingPromises,
 };
 use crate::error::SinterError;
 use crate::event_loop::{EventLoop, PollReport};
 use crate::extension::Extension;
-use crate::metrics::RuntimeMetrics;
+use crate::metrics::{MetricSpan, RuntimeMetrics};
 use crate::ops::{OpDescriptor, OpDispatch, OpError, OpInvocation, OpRegistry, OpResult};
 use crate::state::OpState;
 
@@ -79,6 +80,24 @@ impl RuntimeOptions {
     pub const fn with_jit(mut self, mode: JitMode) -> Self {
         self.jit = Some(mode);
         self
+    }
+
+    /// Freezes the process-wide JIT mode before any VM is created.
+    ///
+    /// Call this on the main thread before spawning worker threads so the
+    /// `LIBJS_JIT` environment write happens while the process is still
+    /// single-threaded. Later calls (including from workers) only observe the
+    /// frozen mode.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`sinter_libjs::JitError::Frozen`] when the process already
+    /// froze a different mode.
+    pub fn prepare(self) -> Result<Self, SinterError> {
+        if let Some(mode) = self.jit {
+            jit::configure_process(mode)?;
+        }
+        Ok(self)
     }
 }
 
@@ -184,7 +203,10 @@ pub struct RuntimeCore {
     /// Cloneable sender handed to async ops.
     completion_tx: CompletionSender,
     /// Completion messages drained on the owning thread by `poll_event_loop`.
-    completion_rx: Receiver<OpCompletion>,
+    completion_rx: CompletionReceiver,
+    /// Completions received by `wait_for_progress` while waiting off the poll
+    /// path; drained before the receiver in `drain_completions`.
+    pending_completions: VecDeque<OpCompletion>,
     vm: LibJsVm,
     event_loop: Box<EventLoop>,
     /// Task-level timing counters (`RuntimeMetrics`), shared with op captures
@@ -213,9 +235,7 @@ impl RuntimeCore {
     /// process mode, when the native endpoint cannot be attached, or when realm
     /// initialization throws.
     pub fn with_options(options: RuntimeOptions) -> Result<Self, SinterError> {
-        if let Some(mode) = options.jit {
-            jit::configure_process(mode)?;
-        }
+        options.prepare()?;
 
         let (pending, completion_tx, completion_rx) = async_ops::create_channel();
 
@@ -248,6 +268,7 @@ impl RuntimeCore {
             pending,
             completion_tx,
             completion_rx,
+            pending_completions: VecDeque::new(),
             vm,
             event_loop,
             metrics: Rc::new(RefCell::new(RuntimeMetrics::default())),
@@ -392,14 +413,14 @@ impl RuntimeCore {
     /// Returns [`SinterError::Parse`] for syntax errors and
     /// [`SinterError::Exception`] for an uncaught JavaScript exception.
     pub fn eval_script(&mut self, filename: &str, source: &str) -> Result<Value, SinterError> {
-        let eval_start = Instant::now();
+        let eval_span = self.begin_metric_span();
         let engine = self.vm.vm();
         let realm = self.realm.cell();
         let source_utf16 = Utf16String::from_utf8(source);
         let script = match Script::parse_with_filename(engine, &source_utf16, realm, filename) {
             Ok(script) => script,
             Err(errors) => {
-                self.record_js_eval(eval_start.elapsed());
+                self.end_js_eval(eval_span);
                 let message = errors
                     .iter()
                     .map(ToString::to_string)
@@ -415,7 +436,7 @@ impl RuntimeCore {
         // trigger GC before the first bytecode reads it.
         let script_root = CellRoot::new(script);
         let result = engine.run_script(script_root.cell(), None);
-        self.record_js_eval(eval_start.elapsed());
+        self.end_js_eval(eval_span);
         match result {
             Ok(value) => {
                 drop(script_root);
@@ -431,9 +452,9 @@ impl RuntimeCore {
     /// Called automatically at the end of [`eval_script`](Self::eval_script)
     /// and [`poll_event_loop`](Self::poll_event_loop).
     pub fn drain_microtasks(&mut self) {
-        let start = Instant::now();
+        let span = self.begin_metric_span();
         self.vm.vm().run_queued_promise_jobs();
-        self.record_microtask_drain(start.elapsed());
+        self.end_microtask_drain(span);
     }
 
     /// Settles completed async ops, reaps aborted pending promises (rejecting
@@ -446,13 +467,44 @@ impl RuntimeCore {
     pub fn poll_event_loop(&mut self) -> PollReport {
         let aborted = self.reap_aborted();
         let settled = self.drain_completions();
-        let poll_start = Instant::now();
+        let poll_span = self.begin_metric_span();
         let mut report = self.event_loop.poll();
-        self.record_microtask_drain(poll_start.elapsed());
+        // Timer/event callbacks are JavaScript execution; op marshalling
+        // nested inside them is excluded by the span accounting.
+        self.end_js_eval(poll_span);
         report.promises_settled = settled;
         report.promises_aborted = aborted;
         self.drain_microtasks();
         report
+    }
+
+    /// Blocks the owning thread until a completion arrives, an event-loop
+    /// timer becomes due, or `timeout` elapses.
+    ///
+    /// Returns `true` when a completion message was received (it is buffered
+    /// and settled by the next `poll_event_loop`). Callers that poll while
+    /// top-level `await` or async-op promises are pending should use this
+    /// instead of spinning with `yield_now`/short sleeps: completion messages
+    /// wake the wait immediately, and the wait is capped at the earliest
+    /// timer deadline.
+    pub fn wait_for_progress(&mut self, timeout: Duration) -> bool {
+        if !self.pending_completions.is_empty() {
+            return true;
+        }
+        let wait = match self.event_loop.next_deadline() {
+            Some(deadline) => timeout.min(deadline.saturating_duration_since(Instant::now())),
+            None => timeout,
+        };
+        if wait.is_zero() {
+            return false;
+        }
+        match self.completion_rx.recv_timeout(wait) {
+            Ok(completion) => {
+                self.pending_completions.push_back(completion);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Marks the pending promise `promise_id` as aborted.
@@ -494,7 +546,14 @@ impl RuntimeCore {
     /// Drains queued completion messages and settles their promises.
     fn drain_completions(&mut self) -> usize {
         let mut settled = 0;
-        while let Some(completion) = async_ops::try_recv(&self.completion_rx) {
+        loop {
+            let completion = match self.pending_completions.pop_front() {
+                Some(completion) => completion,
+                None => match self.completion_rx.try_recv() {
+                    Some(completion) => completion,
+                    None => break,
+                },
+            };
             if let Some(queued_at) = completion.queued_at {
                 let waited = queued_at.elapsed();
                 self.record_metric(|metrics| metrics.queue_wait += waited);
@@ -673,20 +732,39 @@ impl RuntimeCore {
         }
     }
 
-    /// Records `duration` as JavaScript evaluation time (used by `eval_script`
-    /// and the module executor).
-    pub(crate) fn record_js_eval(&self, duration: Duration) {
+    /// Starts a JavaScript or microtask span whose final duration excludes
+    /// any `op_marshal` recorded while it was running.
+    pub(crate) fn begin_metric_span(&self) -> MetricSpan {
+        let op_marshal_before = self
+            .metrics
+            .try_borrow()
+            .map_or(Duration::ZERO, |metrics| metrics.op_marshal);
+        MetricSpan::new(op_marshal_before)
+    }
+
+    fn span_duration_excluding_marshal(&self, span: &MetricSpan) -> Duration {
+        let elapsed = span.elapsed();
+        let marshal = self.metrics.try_borrow().map_or(Duration::ZERO, |metrics| {
+            metrics.op_marshal.saturating_sub(span.op_marshal_before())
+        });
+        elapsed.saturating_sub(marshal)
+    }
+
+    /// Finishes a span and records it as JavaScript evaluation time.
+    pub(crate) fn end_js_eval(&self, span: MetricSpan) {
+        let duration = self.span_duration_excluding_marshal(&span);
         self.record_metric(|metrics| metrics.js_eval += duration);
+    }
+
+    /// Finishes a span and records it as microtask-drain time.
+    fn end_microtask_drain(&self, span: MetricSpan) {
+        let duration = self.span_duration_excluding_marshal(&span);
+        self.record_metric(|metrics| metrics.microtask_drain += duration);
     }
 
     /// Records `duration` as op-boundary marshalling time.
     fn record_op_marshal(&self, duration: Duration) {
         self.record_metric(|metrics| metrics.op_marshal += duration);
-    }
-
-    /// Records `duration` as microtask/event-loop polling time.
-    fn record_microtask_drain(&self, duration: Duration) {
-        self.record_metric(|metrics| metrics.microtask_drain += duration);
     }
 
     /// Registered ops.

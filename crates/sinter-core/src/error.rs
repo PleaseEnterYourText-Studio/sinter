@@ -5,7 +5,7 @@
 //! boundary) or to [`crate::ops::OpError`] (op boundary), so host code never has
 //! to reason about engine-owned handles.
 
-use sinter_libjs::api::{Utf16View, Value, Vm};
+use sinter_libjs::api::{Root, Utf16View, Value, Vm};
 use sinter_libjs::{AttachError, JitError};
 
 /// Top-level error type returned by `RuntimeCore` entry points.
@@ -93,6 +93,13 @@ pub enum SinterError {
         /// Formatted JavaScript exception or diagnostic message.
         message: String,
     },
+
+    /// Execution did not settle before the caller-supplied timeout.
+    #[error("execution timed out: {message}")]
+    Timeout {
+        /// What timed out.
+        message: String,
+    },
 }
 
 impl SinterError {
@@ -117,7 +124,11 @@ impl SinterError {
 /// `Error.prototype.toString`), so it may itself throw; in that case a stable
 /// placeholder is returned instead of losing the original failure.
 pub(crate) fn format_exception(vm: &Vm, value: Value) -> String {
-    match value.to_utf16_string(vm) {
+    // `value` may be the only handle to the thrown object/cell while
+    // `to_utf16_string` allocates and can run user `toString`; root it for the
+    // conversion so a GC cycle cannot collect it under us.
+    let root = Root::new(vm, value);
+    match root.value().to_utf16_string(vm) {
         Ok(utf16) => Utf16View::of_string(&utf16).to_utf8(),
         Err(_) => "<javascript exception value could not be converted to a string>".to_owned(),
     }

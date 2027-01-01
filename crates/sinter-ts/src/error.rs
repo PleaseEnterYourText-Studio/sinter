@@ -155,6 +155,15 @@ pub enum LoaderError {
         /// Why the write failed.
         message: String,
     },
+    /// The configured disk-cache directory failed the safety checks (not a
+    /// private directory, a symbolic link, or not a directory at all).
+    #[error("unsafe cache directory `{path}`: {message}")]
+    InsecureCache {
+        /// Offending cache directory.
+        path: PathBuf,
+        /// Why it was rejected.
+        message: String,
+    },
 }
 
 /// Formats engine diagnostics as one multi-line message.

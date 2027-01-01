@@ -23,14 +23,14 @@
 //! `Loader::load`, plus the sums over workers of `init_bootstrap_ms`,
 //! `execute_poll_ms`, `teardown_reclaim_ms`), `runtime` (summed task-level
 //! `queue_wait_ms`, `op_marshal_ms`, `js_eval_ms`, `microtask_drain_ms`) and
-//! `rss_kb` (process RSS after the workers join).
+//! `rss_peak_kb` (process `VmHWM` peak RSS after the workers join).
 
 #![warn(missing_docs)]
 
 mod args;
 mod run;
 
-pub use args::{ArgsError, Invocation, RunArgs, USAGE, parse_args};
+pub use args::{ArgsError, Invocation, MAX_WORKERS, RunArgs, USAGE, parse_args, parse_args_os};
 pub use run::{
     CliError, NODE_LITE_BUILTIN_RESOLVER, RunReport, WorkerReport, host_graph_from_module_graph,
     report_json, run,

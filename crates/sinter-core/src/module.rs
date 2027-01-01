@@ -38,10 +38,14 @@
 //!    thread, and the guard restores the previous table on drop.
 //! 4. `load_requested_modules` → `link` → `evaluate`, polling
 //!    `poll_event_loop` while the evaluation promise is pending so top-level
-//!    `await` over async ops/timers completes. A rejected load/link/evaluate
-//!    is reported as [`SinterError::Module`] carrying the entry filename;
-//!    parse failures are [`SinterError::Parse`] with the failing module's
-//!    filename. The runtime stays usable afterwards.
+//!    `await` over async ops/timers completes. Between polls the thread blocks
+//!    in [`RuntimeCore::wait_for_progress`] until a completion arrives or a
+//!    timer is due instead of spinning. A rejected load/link/evaluate is
+//!    reported as [`SinterError::Module`] carrying the entry filename; parse
+//!    failures are [`SinterError::Parse`] with the failing module's filename;
+//!    exceeding the caller's optional timeout (or the host context setter's
+//!    deadline) is [`SinterError::Timeout`]. The runtime stays usable
+//!    afterwards.
 //!
 //! Each call creates fresh module records and evaluates the graph once; the
 //! `HostModuleGraph` itself is plain data and can be shared across worker
@@ -56,7 +60,9 @@
 //! so a leftover `require('x')` call fails with that explicit error instead of
 //! `ReferenceError: require is not defined`. The stub stays installed for the
 //! lifetime of the runtime, so `typeof require` is `'function'` in later
-//! `eval_script` calls on the same runtime (locked by tests). `require` edges
+//! `eval_script` calls on the same runtime (locked by tests). It is installed
+//! with `define_direct_property`, so an existing host-defined
+//! `globalThis.require` is intentionally replaced. `require` edges
 //! in a `HostModule`'s dependency lists are represented as normal graph nodes
 //! by the pipeline, but the engine only loads what `import` statements request,
 //! so a module reachable only through `require` is parsed and never evaluated.
@@ -65,15 +71,15 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sinter_libjs::ak::{Utf16FlyString, Utf16String};
 use sinter_libjs::api::{
     Attribute, CellRoot, ErrorKind, ForeignCellSlot, Gc, ImportedModulePayload,
-    ImportedModuleReferrer, Module, ModuleRequest, NativeFunction, Promise, PromiseCapability,
-    PromiseState, PropertyAttributes, PropertyKey, PropertyKind, SourceCode, SourceTextModule,
-    SyntheticModule, Throw, ThrowCompletionOr, Trace, Utf16View, Value, Visitor, Vm, call,
-    finish_loading_imported_module,
+    ImportedModuleReferrer, MarkedVec, Module, ModuleRequest, NativeFunction, Promise,
+    PromiseCapability, PromiseState, PropertyAttributes, PropertyKey, PropertyKind, SourceCode,
+    SourceTextModule, SyntheticModule, Throw, ThrowCompletionOr, Trace, Utf16View, Value, Visitor,
+    Vm, call, finish_loading_imported_module,
 };
 
 use crate::error::{SinterError, format_exception};
@@ -143,17 +149,6 @@ enum Dependency {
     Builtin(String),
 }
 
-/// Per-call execution state of one module node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ModuleState {
-    /// Parsed (or about to be parsed), not yet evaluated.
-    Loading,
-    /// Link + evaluate completed.
-    Evaluated,
-    /// Failed; later references reuse the cached message instead of re-running.
-    Failed(String),
-}
-
 /// Thread-local table consulted by the engine's `HostLoadImportedModule` hook.
 struct LoadTable {
     indices: HashMap<String, usize>,
@@ -161,8 +156,6 @@ struct LoadTable {
     builtins: HashMap<String, CellRoot<SyntheticModule>>,
     /// Per node: specifier → target.
     resolutions: Vec<HashMap<String, Dependency>>,
-    /// Per node execution state (diagnostics / failed-module error cache).
-    states: Vec<ModuleState>,
 }
 
 thread_local! {
@@ -184,8 +177,13 @@ impl TableGuard {
 impl Drop for TableGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
-        LOAD_TABLE.with(|cell| {
-            *cell.borrow_mut() = previous;
+        let _ = LOAD_TABLE.try_with(|cell| {
+            // `try_borrow_mut` so unwinding through a panic while the table is
+            // borrowed cannot double-panic; the stale table is simply left
+            // for the next install to replace.
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = previous;
+            }
         });
     }
 }
@@ -226,12 +224,7 @@ fn host_load(
                     ));
                 };
                 match dependency {
-                    Dependency::File(target) => {
-                        if let ModuleState::Failed(message) = &table.states[*target] {
-                            return Err(message.clone());
-                        }
-                        Ok(table.files[*target].cell().as_gc())
-                    }
+                    Dependency::File(target) => Ok(table.files[*target].cell().as_gc()),
                     Dependency::Builtin(builtin) => match table.builtins.get(builtin) {
                         Some(record) => Ok(record.cell().as_gc()),
                         None => Err(format!(
@@ -331,8 +324,10 @@ impl RuntimeCore {
     /// Returns the entry module's namespace object. Loading, linking and
     /// evaluation run on the owning thread; the evaluation promise is advanced
     /// with [`poll_event_loop`](Self::poll_event_loop) until it settles, so
-    /// top-level `await` over async ops/timers works. Microtasks are drained
-    /// before returning.
+    /// top-level `await` over async ops/timers works. While waiting for an
+    /// async completion or timer the thread blocks in
+    /// [`wait_for_progress`](Self::wait_for_progress) rather than spinning.
+    /// Microtasks are drained before returning.
     ///
     /// Evaluating a graph installs the ESM-only `require` stub on the global
     /// object (see the module documentation); it stays installed afterwards.
@@ -352,7 +347,9 @@ impl RuntimeCore {
     ///   module has a syntax error;
     /// * [`SinterError::Module`] when loading (unresolvable specifier,
     ///   unavailable builtin), linking, or evaluating (thrown value or
-    ///   rejected top-level await) fails.
+    ///   rejected top-level await) fails;
+    /// * [`SinterError::Timeout`] when `timeout` expires while the evaluation
+    ///   promise is still pending.
     ///
     /// On error the host execution context and hook are restored and the
     /// runtime remains usable for `eval_script` and another graph evaluation.
@@ -361,21 +358,59 @@ impl RuntimeCore {
         graph: &HostModuleGraph,
         builtins: BuiltinModules<'_>,
     ) -> Result<Value, SinterError> {
+        self.eval_module_graph_with_timeout(graph, builtins, None)
+    }
+
+    /// [`Self::eval_module_graph`] with an optional wall-clock timeout for the
+    /// evaluation wait (top-level `await`, timers, async ops). When the limit
+    /// expires the call fails with [`SinterError::Timeout`]; the runtime stays
+    /// usable.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::eval_module_graph`], plus [`SinterError::Timeout`].
+    pub fn eval_module_graph_with_timeout(
+        &mut self,
+        graph: &HostModuleGraph,
+        builtins: BuiltinModules<'_>,
+        timeout: Option<Duration>,
+    ) -> Result<Value, SinterError> {
+        let deadline = timeout.and_then(|limit| Instant::now().checked_add(limit));
         let ValidatedGraph {
             indices,
             resolutions,
         } = validate_graph(graph)?;
 
-        let files = parse_modules(self, graph)?;
+        let parse_span = self.begin_metric_span();
+        let parsed = parse_modules(self, graph);
+        self.end_js_eval(parse_span);
+        let files = parsed?;
+
         let builtin_map = build_builtin_modules(self, graph, builtins)?;
         install_require_stub(self);
 
         let previous_hook = self.engine_vm().host_load_imported_module();
         self.engine_vm().set_host_load_imported_module(host_load);
-        let result = evaluate_loaded(self, graph, indices, resolutions, files, builtin_map);
+        // `catch_unwind` (instead of a guard borrowing `self`) restores the
+        // hook even if evaluation panics; `TableGuard` already restores the
+        // thread-local table during unwinding.
+        let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            evaluate_loaded(
+                self,
+                graph,
+                indices,
+                resolutions,
+                files,
+                builtin_map,
+                deadline,
+            )
+        }));
         self.engine_vm()
             .set_host_load_imported_module(previous_hook);
-        result
+        match evaluated {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 }
 
@@ -570,8 +605,13 @@ fn build_builtin_modules(
     let function = CellRoot::new(function_value.as_object());
 
     for specifier in specifiers {
-        let (entries, export_names) = {
+        // Everything that holds GC handles for this builtin stays rooted until
+        // `SyntheticModule::create` has moved the captured values into the
+        // engine-owned synthetic module: the namespace result via `CellRoot`,
+        // each export value via `MarkedVec`.
+        let synthetic = {
             let vm = core.engine_vm();
+            let realm = core.realm_cell();
             let argument = crate::ops::js_string_value(vm, &specifier);
             let result = call(
                 vm,
@@ -596,8 +636,9 @@ fn build_builtin_modules(
                     format!("builtin module resolver returned a non-object for '{specifier}'"),
                 ));
             }
-            let namespace = result.as_object();
+            let namespace = CellRoot::new(result.as_object());
             let keys = namespace
+                .cell()
                 .enumerable_own_property_names(vm, PropertyKind::Key)
                 .map_err(|throw| {
                     module_error(
@@ -609,8 +650,10 @@ fn build_builtin_modules(
                         ),
                     )
                 })?;
-            let mut entries = Vec::new();
-            for key in keys.to_vec() {
+            let key_list = keys.to_vec();
+            let mut names = Vec::with_capacity(key_list.len());
+            let values = MarkedVec::with_capacity(vm, key_list.len());
+            for key in key_list {
                 let key_utf16 = key.to_utf16_string(vm).map_err(|throw| {
                     module_error(
                         "<builtins>",
@@ -623,34 +666,42 @@ fn build_builtin_modules(
                 })?;
                 let key_name = Utf16View::of_string(&key_utf16).to_utf8();
                 let property_key = PropertyKey::from_utf16_string(&key_utf16);
-                let value = namespace.get(vm, &property_key).map_err(|throw| {
+                let value = namespace
+                    .cell()
+                    .get(vm, &property_key)
+                    .map_err(|throw| {
+                        module_error(
+                            "<builtins>",
+                            "load",
+                            format!(
+                                "reading export '{key_name}' of builtin module '{specifier}' failed: {}",
+                                format_exception(vm, throw.value())
+                            ),
+                        )
+                    })?;
+                names.push(Utf16FlyString::from_utf8(&key_name));
+                values.push(value);
+            }
+            let mut entries = Vec::with_capacity(names.len());
+            for (index, name) in names.iter().enumerate() {
+                let value = values.get(index).ok_or_else(|| {
                     module_error(
                         "<builtins>",
                         "load",
-                        format!(
-                            "reading export '{key_name}' of builtin module '{specifier}' failed: {}",
-                            format_exception(vm, throw.value())
-                        ),
+                        format!("lost export value {index} of builtin module '{specifier}'"),
                     )
                 })?;
-                entries.push((Utf16FlyString::from_utf8(&key_name), value));
+                entries.push((name.clone(), value));
             }
-            let names = entries
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            (entries, names)
+            SyntheticModule::create(
+                vm,
+                realm,
+                names,
+                SyntheticExports { entries },
+                set_synthetic_exports,
+                format!("<builtin:{specifier}>"),
+            )
         };
-        let vm = core.engine_vm();
-        let realm = core.realm_cell();
-        let synthetic = SyntheticModule::create(
-            vm,
-            realm,
-            export_names,
-            SyntheticExports { entries },
-            set_synthetic_exports,
-            format!("<builtin:{specifier}>"),
-        );
         map.insert(specifier, CellRoot::new(synthetic));
     }
     Ok(map)
@@ -691,36 +742,37 @@ fn evaluate_loaded(
     resolutions: Vec<HashMap<String, Dependency>>,
     files: Vec<CellRoot<SourceTextModule>>,
     builtins: HashMap<String, CellRoot<SyntheticModule>>,
+    deadline: Option<Instant>,
 ) -> Result<Value, SinterError> {
-    let states = vec![ModuleState::Loading; graph.modules.len()];
     let guard = TableGuard::install(LoadTable {
         indices,
         files,
         builtins,
         resolutions,
-        states,
     });
 
-    let entry_index = graph.entry;
-    let entry_filename = graph.modules[entry_index].filename.clone();
+    let entry_filename = graph.modules[graph.entry].filename.clone();
     let entry = LOAD_TABLE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .map(|table| table.files[entry_index].cell())
+            .map(|table| table.files[graph.entry].cell())
             .expect("table installed")
     });
 
     // 1. Load requested modules (the hook completes every request synchronously).
     {
-        let call_start = Instant::now();
+        let promise = {
+            let vm = core.engine_vm();
+            let span = core.begin_metric_span();
+            let capability = entry.load_requested_modules(vm, ForeignCellSlot::empty());
+            core.end_js_eval(span);
+            CellRoot::new(promise_of(capability))
+        };
         let vm = core.engine_vm();
-        let capability = entry.load_requested_modules(vm, ForeignCellSlot::empty());
-        let promise = promise_of(capability);
-        core.record_js_eval(call_start.elapsed());
-        match promise.state() {
+        match promise.cell().state() {
             PromiseState::Fulfilled => {}
             PromiseState::Rejected => {
-                let message = format_exception(vm, promise.result());
+                let message = format_exception(vm, promise.cell().result());
                 return Err(module_error(&entry_filename, "load", message));
             }
             PromiseState::Pending => {
@@ -735,10 +787,10 @@ fn evaluate_loaded(
 
     // 2. Link.
     {
-        let call_start = Instant::now();
         let vm = core.engine_vm();
+        let span = core.begin_metric_span();
         let result = entry.link(vm);
-        core.record_js_eval(call_start.elapsed());
+        core.end_js_eval(span);
         if let Err(throw) = result {
             let message = format_exception(vm, throw.value());
             return Err(module_error(&entry_filename, "link", message));
@@ -746,11 +798,17 @@ fn evaluate_loaded(
     }
 
     // 3. Evaluate; poll until the top-level promise settles (handles TLA).
+    // LibGC/LibCore keep repeating maintenance timers armed from runtime
+    // creation (4 s / 5 s, reloading). They are not module work: only timers
+    // above this baseline can ever resolve a module's top-level await. The
+    // baseline is captured before evaluation so timers a module registers
+    // during evaluation count as module work.
+    let baseline_timers = core.event_loop().pending_timer_count();
     let capability = {
-        let call_start = Instant::now();
         let vm = core.engine_vm();
+        let span = core.begin_metric_span();
         let result = entry.evaluate(vm);
-        core.record_js_eval(call_start.elapsed());
+        core.end_js_eval(span);
         match result {
             Ok(capability) => capability,
             Err(throw) => {
@@ -760,10 +818,6 @@ fn evaluate_loaded(
         }
     };
     let promise = CellRoot::new(promise_of(capability));
-    // LibGC/LibCore keep repeating maintenance timers armed from runtime
-    // creation (4 s / 5 s, reloading). They are not module work: only timers
-    // above this baseline can ever resolve a module's top-level await.
-    let baseline_timers = core.event_loop().pending_timer_count();
     loop {
         match promise.cell().state() {
             PromiseState::Fulfilled => break,
@@ -772,10 +826,18 @@ fn evaluate_loaded(
                     let vm = core.engine_vm();
                     format_exception(vm, promise.cell().result())
                 };
-                mark_failed(entry_index, message.clone());
                 return Err(module_error(&entry_filename, "evaluate", message));
             }
             PromiseState::Pending => {
+                if let Some(deadline) = deadline
+                    && Instant::now() >= deadline
+                {
+                    return Err(SinterError::Timeout {
+                        message: format!(
+                            "module '{entry_filename}' evaluation did not settle before the configured timeout"
+                        ),
+                    });
+                }
                 let report = core.poll_event_loop();
                 if promise.cell().state() == PromiseState::Pending {
                     let no_module_timers =
@@ -783,20 +845,27 @@ fn evaluate_loaded(
                     let made_progress = report.promises_settled > 0
                         || report.promises_aborted > 0
                         || report.events_dispatched > 0
+                        || report.timers_fired > 0
                         || report.woken
                         || core.pending_promise_count() > 0;
                     if no_module_timers && !made_progress {
                         let message = "module evaluation promise stayed pending with no pending async operations or timers (unresolved top-level await)".to_owned();
-                        mark_failed(entry_index, message.clone());
                         return Err(module_error(&entry_filename, "evaluate", message));
                     }
-                    std::thread::yield_now();
+                    // Block until a completion arrives or the next timer is
+                    // due; never spin the core while awaiting I/O.
+                    let mut wait = Duration::from_millis(50);
+                    if let Some(deadline) = deadline {
+                        wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+                    }
+                    if !wait.is_zero() {
+                        core.wait_for_progress(wait);
+                    }
                 }
             }
         }
     }
     core.drain_microtasks();
-    mark_evaluated(entry_index);
 
     // 4. Return the entry namespace.
     let namespace = {
@@ -812,20 +881,4 @@ fn promise_of(capability: Gc<PromiseCapability>) -> Gc<Promise> {
         .promise()
         .downcast::<Promise>()
         .expect("a promise capability for %Promise% holds a Promise")
-}
-
-fn mark_failed(index: usize, message: String) {
-    LOAD_TABLE.with(|cell| {
-        if let Some(table) = cell.borrow_mut().as_deref_mut() {
-            table.states[index] = ModuleState::Failed(message);
-        }
-    });
-}
-
-fn mark_evaluated(index: usize) {
-    LOAD_TABLE.with(|cell| {
-        if let Some(table) = cell.borrow_mut().as_deref_mut() {
-            table.states[index] = ModuleState::Evaluated;
-        }
-    });
 }

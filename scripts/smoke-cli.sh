@@ -115,11 +115,25 @@ run_scenario() {
     local name="$1"
     shift
     echo "==> ${name}"
-    if "$@"; then
+    # Run the scenario in a subshell with `set -e` active: inside a plain
+    # `if fn; then`, bash disables errexit for the whole function body, so
+    # only the last command's status would decide the result. The subshell
+    # exits non-zero on the first failing command (and preserves the outer
+    # counters because they are updated here).
+    local status=0
+    # Do not put the subshell in an `||` / `if` context: bash then ignores
+    # `set -e` inside it for the whole subshell. Temporarily disable the
+    # outer errexit instead, let the subshell run with `set -e` active, and
+    # capture its status directly.
+    set +e
+    ( set -e; "$@" )
+    status=$?
+    set -e
+    if [[ "$status" -eq 0 ]]; then
         echo "    PASS: ${name}"
         passed=$((passed + 1))
     else
-        echo "    FAIL: ${name}"
+        echo "    FAIL: ${name} (exit ${status})"
         failed=$((failed + 1))
     fi
     return 0
@@ -158,7 +172,7 @@ for key in ("queue_wait_ms", "op_marshal_ms", "js_eval_ms", "microtask_drain_ms"
     value = data["runtime"][key]
     assert isinstance(value, (int, float)) and value >= 0, (key, data)
 assert data["runtime"]["js_eval_ms"] > 0, data
-rss = data["rss_kb"]
+rss = data["rss_peak_kb"]
 assert rss is None or (isinstance(rss, int) and rss > 0), data
 PY
 

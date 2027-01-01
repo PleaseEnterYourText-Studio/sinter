@@ -226,7 +226,8 @@ fn tsx_classic_output_runs_with_a_fixture_supplied_react_binding() {
 #[test]
 fn disk_cache_reload_preserves_execution_semantics() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("cache dir");
+    let cache_root = tempfile::tempdir().expect("cache dir");
+    let cache = cache_root.path().join("cache");
     write(
         dir.path(),
         "src/main.ts",
@@ -244,7 +245,7 @@ fn disk_cache_reload_preserves_execution_semantics() {
          export const join = (a: string, b: string) => `${a}-${b}`;\n",
     );
 
-    let first = load(dir.path(), "src/main.ts", Some(cache.path()));
+    let first = load(dir.path(), "src/main.ts", Some(&cache));
     assert!(
         first.nodes.iter().all(|node| !node.from_cache),
         "cold load compiles"
@@ -265,7 +266,7 @@ fn disk_cache_reload_preserves_execution_semantics() {
     }
 
     // A fresh Loader (memory cache empty) reads the disk tier.
-    let second = load(dir.path(), "src/main.ts", Some(cache.path()));
+    let second = load(dir.path(), "src/main.ts", Some(&cache));
     assert!(
         second.nodes.iter().all(|node| node.from_cache),
         "warm load comes from the disk cache"

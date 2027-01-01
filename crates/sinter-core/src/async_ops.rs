@@ -8,11 +8,14 @@
 //!
 //! * the sender is `Send + Clone` and carries only plain Rust data
 //!   ([`CompletionValue`] / [`CompletionError`]), never a GC handle;
-//! * messages queue in a **bounded** channel. `fulfill`/`reject` block when
-//!   the queue is full (backpressure: the producer slows down instead of the
-//!   runtime growing without bound) and are therefore only safe off the
-//!   owning thread; `try_fulfill`/`try_reject` never block and return
-//!   [`CompletionSendError::Full`] instead;
+//! * messages queue in a **bounded** channel (a `Mutex` + two `Condvar`s).
+//!   `fulfill`/`reject` block when the queue is full (backpressure: the
+//!   producer slows down instead of the runtime growing without bound) and
+//!   are therefore only safe off the owning thread;
+//!   `try_fulfill`/`try_reject` never block and return
+//!   [`CompletionSendError::Full`] instead. A message's `queued_at` timestamp
+//!   is taken only once a queue slot is available, so `RuntimeMetrics::queue_wait`
+//!   measures queue residence and not producer-side backpressure;
 //! * the sender records the owning thread at creation. `fulfill`/`reject`
 //!   called on that thread never block: they fall back to the non-blocking
 //!   path and report [`CompletionSendError::OwnerThread`] when the queue is
@@ -29,11 +32,12 @@
 //! [`Weak`] and can no longer create promises once the runtime is gone.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
+use std::time::Instant;
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
 use sinter_libjs::api::{CellRoot, Gc, Promise, Value};
 
 use crate::abort::AbortHandle;
@@ -131,9 +135,123 @@ impl OpCompletion {
         Self {
             promise_id,
             result,
-            queued_at: Some(std::time::Instant::now()),
+            queued_at: Some(Instant::now()),
         }
     }
+}
+
+/// Bounded FIFO completion queue shared by [`CompletionSender`] and
+/// [`CompletionReceiver`].
+///
+/// A hand-written `Mutex` + two `Condvar`s instead of a channel crate so the
+/// enqueue timestamp can be taken *after* a blocking send has waited for a
+/// slot: `RuntimeMetrics::queue_wait` measures queue residence only, not
+/// producer backpressure. Single consumer (the owning thread); any number of
+/// producer threads.
+struct CompletionChannel {
+    state: Mutex<ChannelState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+struct ChannelState {
+    queue: VecDeque<OpCompletion>,
+    closed: bool,
+}
+
+impl CompletionChannel {
+    fn lock(&self) -> MutexGuard<'_, ChannelState> {
+        // A panic while holding the lock cannot leave the queue in a state
+        // that violates its invariants (push/pop/close are single steps).
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn try_push_locked(
+        state: &mut ChannelState,
+        promise_id: u32,
+        result: Result<CompletionValue, CompletionError>,
+    ) -> Result<(), CompletionSendError> {
+        if state.closed {
+            return Err(CompletionSendError::Closed);
+        }
+        if state.queue.len() >= COMPLETION_CHANNEL_CAPACITY {
+            return Err(CompletionSendError::Full);
+        }
+        state.queue.push_back(OpCompletion::new(promise_id, result));
+        Ok(())
+    }
+}
+
+/// Owning-thread end of the completion queue.
+///
+/// Dropping it marks the queue closed (waking any blocked producers with
+/// [`CompletionSendError::Closed`]); this mirrors the disconnect behaviour of
+/// a channel receiver when the runtime is dropped.
+pub(crate) struct CompletionReceiver {
+    channel: Arc<CompletionChannel>,
+}
+
+impl CompletionReceiver {
+    /// Non-blocking pop; `None` when the queue is empty.
+    pub(crate) fn try_recv(&self) -> Option<OpCompletion> {
+        let popped = {
+            let mut state = self.channel.lock();
+            state.queue.pop_front()
+        };
+        if popped.is_some() {
+            self.channel.not_full.notify_one();
+        }
+        popped
+    }
+
+    /// Waits up to `timeout` for a completion.
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<OpCompletion, RecvTimeoutError> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(60 * 60 * 24 * 365));
+        let mut state = self.channel.lock();
+        loop {
+            if let Some(completion) = state.queue.pop_front() {
+                drop(state);
+                self.channel.not_full.notify_one();
+                return Ok(completion);
+            }
+            if state.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (next, _) = self
+                .channel
+                .not_empty
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+        }
+    }
+}
+
+impl Drop for CompletionReceiver {
+    fn drop(&mut self) {
+        {
+            let mut state = self.channel.lock();
+            state.closed = true;
+        }
+        self.channel.not_empty.notify_all();
+        self.channel.not_full.notify_all();
+    }
+}
+
+/// Result of [`CompletionReceiver::recv_timeout`].
+pub(crate) enum RecvTimeoutError {
+    Timeout,
+    Disconnected,
 }
 
 /// Failure while sending a completion.
@@ -187,18 +305,27 @@ impl CompletionSendError {
 ///
 /// The handle remembers the thread that created it (the runtime's owning
 /// thread). See [`Self::is_owner_thread`] and [`Self::fulfill`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CompletionSender {
-    tx: Sender<OpCompletion>,
+    channel: Arc<CompletionChannel>,
     /// Thread that created the runtime; `fulfill`/`reject` fall back to a
     /// non-blocking send when called from here.
     owner: ThreadId,
 }
 
+impl std::fmt::Debug for CompletionSender {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CompletionSender")
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CompletionSender {
-    pub(crate) fn new(tx: Sender<OpCompletion>) -> Self {
+    fn new(channel: Arc<CompletionChannel>) -> Self {
         Self {
-            tx,
+            channel,
             owner: std::thread::current().id(),
         }
     }
@@ -287,11 +414,14 @@ impl CompletionSender {
         promise_id: u32,
         result: Result<CompletionValue, CompletionError>,
     ) -> Result<(), CompletionSendError> {
-        match self.tx.try_send(OpCompletion::new(promise_id, result)) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(CompletionSendError::Full),
-            Err(TrySendError::Disconnected(_)) => Err(CompletionSendError::Closed),
+        let outcome = {
+            let mut state = self.channel.lock();
+            CompletionChannel::try_push_locked(&mut state, promise_id, result)
+        };
+        if outcome.is_ok() {
+            self.channel.not_empty.notify_one();
         }
+        outcome
     }
 
     /// Blocking send for worker threads; non-blocking fallback on the owning
@@ -302,21 +432,35 @@ impl CompletionSender {
         result: Result<CompletionValue, CompletionError>,
     ) -> Result<(), CompletionSendError> {
         if self.is_owner_thread() {
-            return match self.tx.try_send(OpCompletion::new(promise_id, result)) {
+            return match self.try_send(promise_id, result) {
                 Ok(()) => Ok(()),
-                Err(TrySendError::Full(_)) => Err(CompletionSendError::OwnerThread),
-                Err(TrySendError::Disconnected(_)) => Err(CompletionSendError::Closed),
+                Err(CompletionSendError::Full) => Err(CompletionSendError::OwnerThread),
+                Err(error) => Err(error),
             };
         }
-        self.tx
-            .send(OpCompletion::new(promise_id, result))
-            .map_err(|_| CompletionSendError::Closed)
+        let mut state = self.channel.lock();
+        while !state.closed && state.queue.len() >= COMPLETION_CHANNEL_CAPACITY {
+            state = self
+                .channel
+                .not_full
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.closed {
+            return Err(CompletionSendError::Closed);
+        }
+        // Timestamp taken only now that a slot is available: time spent
+        // blocked for backpressure is producer wait, not queue wait.
+        state.queue.push_back(OpCompletion::new(promise_id, result));
+        drop(state);
+        self.channel.not_empty.notify_one();
+        Ok(())
     }
 
     /// Number of completions queued and not yet drained.
     #[must_use]
     pub fn queued_count(&self) -> usize {
-        self.tx.len()
+        self.channel.lock().queue.len()
     }
 }
 
@@ -431,30 +575,25 @@ impl PendingPromises {
 /// Shared handle stored by `RuntimeCore` and held weakly by op captures.
 pub(crate) type SharedPendingPromises = Rc<RefCell<PendingPromises>>;
 
-/// Creates the promise table and the bounded completion channel used by one
+/// Creates the promise table and the bounded completion queue used by one
 /// runtime.
-pub(crate) fn create_channel() -> (
-    SharedPendingPromises,
-    CompletionSender,
-    Receiver<OpCompletion>,
-) {
+pub(crate) fn create_channel() -> (SharedPendingPromises, CompletionSender, CompletionReceiver) {
     let pending: SharedPendingPromises = Rc::new(RefCell::new(PendingPromises::new()));
-    let (tx, rx) = crossbeam_channel::bounded(COMPLETION_CHANNEL_CAPACITY);
-    (pending, CompletionSender::new(tx), rx)
+    let channel = Arc::new(CompletionChannel {
+        state: Mutex::new(ChannelState {
+            queue: VecDeque::with_capacity(COMPLETION_CHANNEL_CAPACITY),
+            closed: false,
+        }),
+        not_empty: Condvar::new(),
+        not_full: Condvar::new(),
+    });
+    let sender = CompletionSender::new(Arc::clone(&channel));
+    (pending, sender, CompletionReceiver { channel })
 }
 
 /// Weak handle used by op captures so they never keep GC roots alive.
 pub(crate) fn weak(pending: &SharedPendingPromises) -> Weak<RefCell<PendingPromises>> {
     Rc::downgrade(pending)
-}
-
-/// Non-blocking receive used by the owning thread.
-///
-/// `Disconnected` is treated like `Empty` because crossbeam still yields
-/// queued messages after disconnect; `try_recv` only reports it once the
-/// queue is drained, which means there is nothing left to settle.
-pub(crate) fn try_recv(receiver: &Receiver<OpCompletion>) -> Option<OpCompletion> {
-    receiver.try_recv().ok()
 }
 
 #[cfg(test)]
@@ -481,7 +620,7 @@ mod tests {
         assert!(!error.is_closed());
 
         // Draining frees capacity again.
-        let drained = std::iter::from_fn(|| try_recv(&rx)).count();
+        let drained = std::iter::from_fn(|| rx.try_recv()).count();
         assert_eq!(drained, COMPLETION_CHANNEL_CAPACITY);
         assert_eq!(sender.try_fulfill(0, CompletionValue::Undefined), Ok(()));
     }
@@ -513,15 +652,15 @@ mod tests {
             .expect("queue has room");
         assert_eq!(sender.queued_count(), 2);
 
-        let first = try_recv(&rx).expect("first message");
+        let first = rx.try_recv().expect("first message");
         assert_eq!(first.promise_id, 7);
         assert_eq!(first.result, Ok(CompletionValue::String("ok".to_owned())));
-        let second = try_recv(&rx).expect("second message");
+        let second = rx.try_recv().expect("second message");
         assert_eq!(
             second.result,
             Err(CompletionError::Abort("cancelled".to_owned()))
         );
-        assert!(try_recv(&rx).is_none());
+        assert!(rx.try_recv().is_none());
     }
 
     #[test]
@@ -553,7 +692,7 @@ mod tests {
 
         // Draining one slot makes room again, and the owner-thread path
         // succeeds without blocking.
-        assert!(try_recv(&rx).is_some());
+        assert!(rx.try_recv().is_some());
         assert_eq!(sender.fulfill(0, CompletionValue::Undefined), Ok(()));
         assert_eq!(sender.queued_count(), COMPLETION_CHANNEL_CAPACITY);
     }
@@ -568,7 +707,7 @@ mod tests {
         }
 
         let worker_sender = sender.clone();
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             assert!(!worker_sender.is_owner_thread());
             worker_sender
@@ -586,7 +725,7 @@ mod tests {
         );
 
         // Free one slot on the owning thread; the blocked send completes.
-        let first = try_recv(&rx).expect("drain one slot");
+        let first = rx.try_recv().expect("drain one slot");
         assert_eq!(first.promise_id, 1);
         done_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -595,7 +734,7 @@ mod tests {
 
         // The late message is queued at the tail with its payload intact.
         let mut last = None;
-        while let Some(completion) = try_recv(&rx) {
+        while let Some(completion) = rx.try_recv() {
             last = Some(completion);
         }
         let last = last.expect("worker message present");
@@ -617,5 +756,44 @@ mod tests {
         .join()
         .expect("worker thread");
         assert_eq!(sender.queued_count(), 1);
+    }
+
+    #[test]
+    fn blocked_send_timestamps_after_backpressure_wait() {
+        let (_pending, sender, rx) = create_channel();
+        for id in 1..=(COMPLETION_CHANNEL_CAPACITY as u32) {
+            sender
+                .try_fulfill(id, CompletionValue::Int(id as i32))
+                .expect("fits");
+        }
+        let worker_sender = sender.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            worker_sender
+                .fulfill(777, CompletionValue::Undefined)
+                .expect("send succeeds once a slot frees");
+            done_tx.send(()).expect("signal done");
+        });
+
+        // Let the worker block on the full queue, then free one slot.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let unblocked_at = Instant::now();
+        assert!(rx.try_recv().is_some());
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker unblocks");
+        worker.join().expect("worker thread");
+
+        let mut late = None;
+        while let Some(completion) = rx.try_recv() {
+            if completion.promise_id == 777 {
+                late = Some(completion);
+            }
+        }
+        let late = late.expect("worker message present");
+        assert!(
+            late.queued_at.expect("enqueue timestamp") >= unblocked_at,
+            "queued_at must be stamped after the backpressure wait, not before it"
+        );
     }
 }
