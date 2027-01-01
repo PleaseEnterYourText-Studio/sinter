@@ -19,19 +19,36 @@
 //!   removed; IPv6 literals lose their surrounding brackets and are compared
 //!   as parsed addresses (so `[::1]` and `::1` match and `2001:db8::1` equals
 //!   its canonical compressed form); default ports are resolved for
-//!   `http` (80) and `https` (443) before matching.
+//!   `http` (80) and `https` (443) before matching. IP literals are folded to
+//!   the address they actually reach: IPv4-mapped IPv6
+//!   (`::ffff:a.b.c.d`), IPv4-compatible IPv6 (`::a.b.c.d`, excluding `::`
+//!   and `::1`) and unspecified addresses (`0.0.0.0` → `127.0.0.1`,
+//!   `::` → `::1`) match the same rules as their effective IPv4/loopback
+//!   address, so a `127.0.0.1` deny rule also blocks `[::ffff:127.0.0.1]`,
+//!   `[::127.0.0.1]` and `0.0.0.0`.
+//! * **Host literals vs. resolved addresses**: allow/deny rules match the
+//!   host named in the URL. Because a domain can resolve to an address that an
+//!   IP deny rule names, [`NetPermissions::denies_resolved`] lets callers
+//!   evaluate IP deny rules against the addresses a domain resolves to
+//!   (`--deny-net=127.0.0.1` blocks `localhost` once resolved); literal
+//!   matching alone stays host-based.
 //!
 //! # Rule syntax
 //!
 //! A network rule is `host[port]`, where `host` is one of:
 //!
-//! * an exact domain (`example.com`, `localhost`), matching that host only;
+//! * an exact domain (`example.com`, `localhost`, `my_host`), matching that
+//!   host only. Labels may contain ASCII letters, digits, `-` and `_` (WHATWG
+//!   URL hosts allow underscores) and must not start or end with `-`;
 //! * a subdomain wildcard (`*.example.com`), matching any non-empty subdomain
 //!   (`a.example.com`, `a.b.example.com`) but not the apex `example.com` and
 //!   never an IP address;
 //! * an IPv4 address (`127.0.0.1`);
-//! * an IPv6 address, bracketed when a port follows (`[::1]`,
-//!   `[::1]:8080`) or bare when no port is given (`::1`);
+//! * an IPv6 address in brackets (`[::1]`, `[::1]:8080`). Brackets are
+//!   mandatory in rules: an unbracketed IPv6 literal such as `::1` or
+//!   `::1:443` is rejected as ambiguous instead of being silently parsed as a
+//!   different host. [`HostPattern::parse`] and [`NetTarget::new`] still
+//!   accept bare IPv6 host strings for programmatic use;
 //! * `*` (any host).
 //!
 //! The optional `:port` is a `u16`; when omitted the rule matches every port
@@ -40,8 +57,9 @@
 //! not `https://example.com` (port 443).
 
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use crate::state::OpState;
 
@@ -307,6 +325,13 @@ impl NetRuleSet {
     pub fn matches(&self, target: &NetTarget) -> bool {
         self.rules.iter().any(|rule| rule.matches(target))
     }
+
+    /// Whether any rule is an exact IP-literal rule (port ignored).
+    fn has_ip_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| matches!(rule.host.kind, HostPatternKind::Exact(CanonicalHost::Ip(_))))
+    }
 }
 
 /// Network permission policy: an allow set and a deny set.
@@ -373,6 +398,37 @@ impl NetPermissions {
         } else {
             Err(DenyReason::DefaultDeny)
         }
+    }
+
+    /// Whether the deny set contains IP-literal rules that must also be
+    /// evaluated against the resolved addresses of a domain target.
+    ///
+    /// Callers can skip DNS resolution when this is `false`.
+    #[must_use]
+    pub fn deny_checks_resolved_addresses(&self) -> bool {
+        self.deny.has_ip_rules()
+    }
+
+    /// Whether any of `addresses` is explicitly denied at `port` by an IP
+    /// deny rule.
+    ///
+    /// Addresses go through the same canonicalization as literal targets
+    /// (IPv4-mapped/compatible IPv6 and unspecified addresses fold to their
+    /// effective IPv4/loopback address). Domain deny rules are not consulted
+    /// here; this is the resolved-address companion to [`Self::check`] for
+    /// hostnames that resolve to a denied IP.
+    #[must_use]
+    pub fn denies_resolved(&self, addresses: &[IpAddr], port: u16) -> bool {
+        if addresses.is_empty() || !self.deny.has_ip_rules() {
+            return false;
+        }
+        addresses.iter().any(|&address| {
+            let target = NetTarget {
+                host: CanonicalHost::Ip(canonicalize_ip(address)),
+                port,
+            };
+            self.deny.matches(&target)
+        })
     }
 }
 
@@ -504,8 +560,21 @@ impl OpState {
     /// unit test), keeping capability checks fail-closed.
     #[must_use]
     pub fn permissions(&self) -> &Permissions {
-        self.extension::<Permissions>(PERMISSIONS_EXTENSION_KEY)
+        self.extension::<Arc<Permissions>>(PERMISSIONS_EXTENSION_KEY)
+            .map(AsRef::as_ref)
             .unwrap_or(&DENY_ALL_PERMISSIONS)
+    }
+
+    /// Cheap shared handle to the runtime's permission snapshot.
+    ///
+    /// Ops that hand the policy to a worker thread should clone this `Arc`
+    /// instead of deep-cloning the rule sets. Falls back to a deny-all
+    /// snapshot when nothing was seeded.
+    #[must_use]
+    pub fn permissions_shared(&self) -> Arc<Permissions> {
+        self.extension::<Arc<Permissions>>(PERMISSIONS_EXTENSION_KEY)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Permissions::deny_all()))
     }
 }
 
@@ -548,6 +617,44 @@ fn parse_host_pattern(input: &str) -> Result<HostPatternKind, &'static str> {
     Ok(HostPatternKind::Exact(parse_canonical_host(input)?))
 }
 
+/// Folds IP literals to the address they actually reach so equivalent spellings
+/// compare equal in both rules and targets.
+///
+/// * IPv4-mapped IPv6 (`::ffff:a.b.c.d`) and IPv4-compatible IPv6
+///   (`::a.b.c.d`, excluding `::` and `::1`) become the IPv4 address;
+/// * the unspecified addresses `0.0.0.0` and `::` become the loopback address
+///   (`127.0.0.1` / `::1`), because connecting to an unspecified address
+///   reaches the local host.
+fn canonicalize_ip(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                return IpAddr::V6(Ipv6Addr::LOCALHOST);
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return canonicalize_ip(IpAddr::V4(v4));
+            }
+            if is_ipv4_compatible(v6)
+                && let Some(v4) = v6.to_ipv4()
+            {
+                return canonicalize_ip(IpAddr::V4(v4));
+            }
+            IpAddr::V6(v6)
+        }
+    }
+}
+
+/// `::a.b.c.d` with the low 32 bits neither `0` (`::`) nor `1` (`::1`).
+///
+/// `Ipv6Addr::to_ipv4()` also accepts `::`/`::1` (mapping them to
+/// `0.0.0.0`/`0.0.0.1`), so callers must exclude them before converting.
+fn is_ipv4_compatible(addr: Ipv6Addr) -> bool {
+    let segments = addr.segments();
+    segments[..6].iter().all(|&segment| segment == 0) && (segments[6] != 0 || segments[7] > 1)
+}
+
 fn parse_canonical_host(input: &str) -> Result<CanonicalHost, &'static str> {
     if input.is_empty() {
         return Err("host must not be empty");
@@ -560,7 +667,7 @@ fn parse_canonical_host(input: &str) -> Result<CanonicalHost, &'static str> {
             return Err("malformed bracketed IPv6 literal");
         };
         let addr: Ipv6Addr = inner.parse().map_err(|_| "invalid IPv6 literal")?;
-        return Ok(CanonicalHost::Ip(IpAddr::V6(addr)));
+        return Ok(CanonicalHost::Ip(canonicalize_ip(IpAddr::V6(addr))));
     }
     if input
         .chars()
@@ -573,7 +680,7 @@ fn parse_canonical_host(input: &str) -> Result<CanonicalHost, &'static str> {
         return Err("host must not be empty");
     }
     if let Ok(addr) = stripped.parse::<IpAddr>() {
-        return Ok(CanonicalHost::Ip(addr));
+        return Ok(CanonicalHost::Ip(canonicalize_ip(addr)));
     }
     let lowered = stripped.to_ascii_lowercase();
     validate_domain(&lowered)?;
@@ -594,9 +701,11 @@ fn validate_domain(domain: &str) -> Result<(), &'static str> {
         if label.len() > 63 {
             return Err("host label is too long");
         }
+        // Underscores are valid in WHATWG URL hosts (`new URL` accepts
+        // `my_host`), so rules and targets must be able to represent them.
         if !label
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         {
             return Err("host contains invalid characters");
         }
@@ -635,8 +744,12 @@ fn split_host_port(text: &str) -> Result<(&str, Option<u16>), &'static str> {
     }
     let colons = text.bytes().filter(|&byte| byte == b':').count();
     if colons > 1 {
-        // Unbracketed IPv6 literal: a port needs brackets.
-        return Ok((text, None));
+        // Unbracketed IPv6 (with or without a port) is ambiguous in a rule:
+        // `::1:443` could be the IPv6 address `::1:443` or `[::1]:443`.
+        // Reject instead of guessing a different host.
+        return Err(
+            "IPv6 literals in rules must be enclosed in brackets (e.g. `[::1]` or `[::1]:8080`)",
+        );
     }
     if let Some((host, port_text)) = text.rsplit_once(':') {
         if host.is_empty() {
@@ -753,6 +866,94 @@ mod tests {
         assert!(rules.check_net(&target("[0:0:0:0:0:0:0:1]", 8080)).is_ok());
         assert!(rules.check_net(&target("::1", 8081)).is_err());
         assert!(rules.check_net(&t).is_ok());
+    }
+
+    #[test]
+    fn ip_literals_fold_to_the_address_they_reach() {
+        // IPv4-mapped and IPv4-compatible IPv6 addresses are the IPv4 address
+        // they actually connect to; unspecified addresses reach loopback.
+        let mapped = HostPattern::parse("[::ffff:127.0.0.1]").expect("mapped pattern");
+        assert_eq!(mapped, HostPattern::parse("127.0.0.1").unwrap());
+        assert_eq!(mapped.to_string(), "127.0.0.1");
+        let mapped_hex = HostPattern::parse("[::ffff:7f00:1]").expect("mapped hex pattern");
+        assert_eq!(mapped_hex, mapped);
+        let compatible = HostPattern::parse("[::127.0.0.1]").expect("compatible pattern");
+        assert_eq!(compatible, mapped);
+        let compatible_hex = HostPattern::parse("[::7f00:1]").expect("compatible hex pattern");
+        assert_eq!(compatible_hex, mapped);
+
+        assert_eq!(target("[::ffff:127.0.0.1]", 80), target("127.0.0.1", 80));
+        assert_eq!(target("[::127.0.0.1]", 80), target("127.0.0.1", 80));
+        assert_eq!(target("0.0.0.0", 80), target("127.0.0.1", 80));
+        assert_eq!(target("[::]", 80), target("[::1]", 80));
+        // Loopback and unspecified v6 addresses are not folded into IPv4.
+        assert_ne!(target("[::1]", 80), target("127.0.0.1", 80));
+        assert_ne!(target("::0.0.0.2", 80), target("::1", 80));
+        assert_eq!(target("::0.0.0.2", 80), target("0.0.0.2", 80));
+
+        // Deny on the IPv4 spelling blocks every equivalent spelling...
+        let deny_loopback = net("*", "127.0.0.1");
+        for spelling in [
+            "127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:7f00:1]",
+            "[0:0:0:0:0:ffff:127.0.0.1]",
+            "[::127.0.0.1]",
+            "0.0.0.0",
+        ] {
+            let denied = deny_loopback
+                .check_net(&target(spelling, 8080))
+                .expect_err(&format!("{spelling} must be denied"));
+            assert_eq!(denied.reason(), DenyReason::ExplicitDeny);
+        }
+        // ...and deny on the mapped spelling blocks the IPv4 target too.
+        let deny_mapped = net("*", "[::ffff:127.0.0.1]");
+        assert_eq!(
+            deny_mapped
+                .check_net(&target("127.0.0.1", 8080))
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+        // Allow on the IPv4 spelling admits the mapped spelling.
+        let allow_loopback = net("127.0.0.1:8080", "");
+        assert!(
+            allow_loopback
+                .check_net(&target("[::ffff:127.0.0.1]", 8080))
+                .is_ok()
+        );
+        assert!(allow_loopback.check_net(&target("0.0.0.0", 8080)).is_ok());
+    }
+
+    #[test]
+    fn resolved_address_deny_check_only_consults_ip_rules() {
+        let policy = net("*", "127.0.0.1:8080");
+        assert!(policy.net().deny_checks_resolved_addresses());
+        let localhost: IpAddr = "127.0.0.1".parse().unwrap();
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.10".parse().unwrap();
+        assert!(policy.net().denies_resolved(&[localhost], 8080));
+        assert!(policy.net().denies_resolved(&[mapped], 8080));
+        assert!(!policy.net().denies_resolved(&[localhost], 8081));
+        assert!(!policy.net().denies_resolved(&[other], 8080));
+        assert!(!policy.net().denies_resolved(&[], 8080));
+
+        let host_only_deny = net("*", "localhost");
+        assert!(!host_only_deny.net().deny_checks_resolved_addresses());
+        assert!(!host_only_deny.net().denies_resolved(&[localhost], 8080));
+    }
+
+    #[test]
+    fn underscore_domains_are_valid_hosts() {
+        let pattern = HostPattern::parse("My_Host.Example").expect("underscore host");
+        assert_eq!(pattern.to_string(), "my_host.example");
+        assert!(pattern.matches_host(&target("my_host.example", 80)));
+        let rules = net("my_host:8080", "");
+        assert!(rules.check_net(&target("MY_HOST", 8080)).is_ok());
+        assert!(rules.check_net(&target("my_host", 8081)).is_err());
+        // Wildcards over underscore labels work too.
+        let wildcard = net("*.my_host", "");
+        assert!(wildcard.check_net(&target("api.my_host", 80)).is_ok());
     }
 
     #[test]
@@ -902,10 +1103,14 @@ mod tests {
             ("*.127.0.0.1", "must name a domain"),
             ("*.example..com", "empty label"),
             ("*example.com", "invalid characters"),
-            ("exa_mple.com", "invalid characters"),
+            ("exa!mple.com", "invalid characters"),
             ("-bad.example", "must not start or end"),
             ("bad-.example", "must not start or end"),
             ("a..b", "empty label"),
+            ("::1", "enclosed in brackets"),
+            ("::1:443", "enclosed in brackets"),
+            ("::ffff:127.0.0.1", "enclosed in brackets"),
+            ("2001:db8::1:443", "enclosed in brackets"),
         ] {
             let error = NetRuleSet::parse_list(rule)
                 .expect_err(&format!("rule {rule:?} should be rejected"));
@@ -924,6 +1129,10 @@ mod tests {
         assert!(NetTarget::new("bad host", 80).is_err());
         assert!(NetTarget::new("", 80).is_err());
         assert!(NetTarget::new("[::1", 80).is_err());
+        // Not reachable through rules (which require brackets), but the
+        // programmatic host API still accepts bare IPv6 literals.
+        assert!(HostPattern::parse("2001:db8::1").is_ok());
+        assert!(NetTarget::new("::1", 80).is_ok());
         assert!(
             HostPattern::parse("example.com")
                 .unwrap()

@@ -89,6 +89,22 @@
 //! exposes UTF-8 header values); there is no proxy, cookie jar or HTTP cache
 //! layer, and no `deflate` decoding.
 //!
+//! # Permissions
+//!
+//! Network access is default-deny. `op_fetch` reads the runtime's read-only
+//! permission snapshot from `OpState` (an `Arc<Permissions>`, cloned per
+//! request without copying the rules) and checks the initial URL's canonical
+//! host/port before spawning the worker. The worker checks every redirect hop
+//! with the same policy before sending a request, and additionally evaluates
+//! IP-literal deny rules against the addresses a domain host resolves to
+//! (only when the deny set contains IP rules). A denied initial hop rejects
+//! the fetch promise with `PermissionDenied` without opening a connection;
+//! a denied redirect target is rejected before the second request, and the
+//! unread intermediate response is dropped. DNS resolution before the check
+//! and the transport's own resolution are separate lookups, so a hostile
+//! resolver can still race between them (DNS rebinding); pinning the checked
+//! address in the transport is not implemented.
+//!
 //! # rid / resource reclamation responsibilities
 //!
 //! | Resource | Creator | Normal close | On abort | Runtime drop |
@@ -102,12 +118,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
-use ::url::Url;
+use ::url::{Host, Url};
 use bytes::Bytes;
 use serde_json::json;
 use sinter_core::{
@@ -495,7 +512,7 @@ fn op_fetch(state: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<Op
             url.scheme()
         )));
     }
-    let permissions = state.permissions().clone();
+    let permissions = state.permissions_shared();
     check_url(&permissions, &url).map_err(OpError::permission_denied)?;
     let method = validate_method(&method)?;
     let headers = parse_headers(&headers_json)?;
@@ -737,23 +754,70 @@ struct FetchJob {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     redirect: RedirectMode,
-    /// Read-only permission snapshot cloned from the runtime's `OpState`.
+    /// Shared read-only permission snapshot obtained from the runtime's
+    /// `OpState`. Cloning the `Arc` per request does not copy the rule sets.
     /// The worker checks every redirect hop before it sends a request.
-    permissions: Permissions,
+    permissions: Arc<Permissions>,
 }
 
 /// Resolves `url`'s host and effective port (default ports normalized) into a
-/// [`NetTarget`] and checks it against `permissions`.
+/// [`NetTarget`].
 ///
 /// Fails closed: a URL without a host or with a host/port the policy type
 /// cannot represent is reported as denied.
-fn check_url(permissions: &Permissions, url: &Url) -> Result<(), PermissionDenied> {
+fn target_for_url(url: &Url) -> Result<NetTarget, PermissionDenied> {
     let host = url
         .host_str()
         .ok_or_else(|| PermissionDenied::new(url.to_string(), DenyReason::DefaultDeny))?;
-    let target = NetTarget::with_scheme(url.scheme(), host, url.port())
-        .map_err(|_| PermissionDenied::new(url.to_string(), DenyReason::DefaultDeny))?;
-    permissions.check_net(&target)
+    NetTarget::with_scheme(url.scheme(), host, url.port())
+        .map_err(|_| PermissionDenied::new(url.to_string(), DenyReason::DefaultDeny))
+}
+
+/// Checks `url`'s literal host/port against `permissions` and returns the
+/// resolved target (used for the resolved-address deny check).
+fn check_url(permissions: &Permissions, url: &Url) -> Result<NetTarget, PermissionDenied> {
+    let target = target_for_url(url)?;
+    permissions.check_net(&target)?;
+    Ok(target)
+}
+
+/// Evaluates IP-literal deny rules against the addresses a domain host
+/// resolves to. Runs on the fetch worker thread because DNS resolution can
+/// block.
+///
+/// Only called when the deny set contains IP rules. A resolution failure is
+/// left for the transport to report as a network error (it cannot connect
+/// anywhere); domain deny rules are already covered by literal matching.
+fn check_resolved_deny(
+    permissions: &Permissions,
+    url: &Url,
+    target: &NetTarget,
+) -> Result<(), PermissionDenied> {
+    let net = permissions.net();
+    if !net.deny_checks_resolved_addresses() {
+        return Ok(());
+    }
+    let Some(Host::Domain(domain)) = url.host() else {
+        return Ok(());
+    };
+    let Ok(addresses) = (domain, target.port()).to_socket_addrs() else {
+        return Ok(());
+    };
+    let addresses: Vec<IpAddr> = addresses.map(|address| address.ip()).collect();
+    if net.denies_resolved(&addresses, target.port()) {
+        return Err(PermissionDenied::new(
+            target.to_string(),
+            DenyReason::ExplicitDeny,
+        ));
+    }
+    Ok(())
+}
+
+/// Complete per-hop authorization used by the worker for redirect targets:
+/// literal host/port policy plus the resolved-address deny check.
+fn authorize_hop(permissions: &Permissions, url: &Url) -> Result<(), PermissionDenied> {
+    let target = check_url(permissions, url)?;
+    check_resolved_deny(permissions, url, &target)
 }
 
 // -------------------------------------------------------------- worker ------
@@ -897,14 +961,21 @@ fn fetch_blocking(
     let mut redirected = false;
     let mut redirects = 0usize;
 
+    // The initial URL's literal host/port policy was already checked by
+    // `op_fetch` before this worker was spawned; only the resolved-address
+    // deny check (blocking DNS) is deferred to the worker thread.
+    let initial_target = target_for_url(&url).map_err(FetchFailure::PermissionDenied)?;
+    check_resolved_deny(&job.permissions, &url, &initial_target)
+        .map_err(FetchFailure::PermissionDenied)?;
+
     loop {
         if handle.is_aborted() {
             return Err(FetchFailure::Aborted);
         }
-        // Every hop (the initial URL and each redirect target) is checked
-        // before a request is sent, so an allowed first hop cannot redirect
-        // into an unauthorized port or host.
-        check_url(&job.permissions, &url).map_err(FetchFailure::PermissionDenied)?;
+        // Every hop is authorized exactly once before its request is sent:
+        // the initial URL above and each redirect target below in the
+        // `Follow` branch, so an allowed first hop cannot redirect into an
+        // unauthorized port or host.
         let outcome = send_once(agent, &url, &method, &headers, body.as_deref(), handle)?;
         let is_redirect = matches!(outcome.status, 301 | 302 | 303 | 307 | 308);
         let location = if is_redirect {
@@ -941,7 +1012,7 @@ fn fetch_blocking(
                         next.scheme()
                     )));
                 }
-                if let Err(denied) = check_url(&job.permissions, &next) {
+                if let Err(denied) = authorize_hop(&job.permissions, &next) {
                     // Drop the unread intermediate response so its connection
                     // is closed rather than reused, then fail the fetch.
                     drop(outcome);
@@ -1133,4 +1204,58 @@ fn encode_response(response: &FetchedResponse, stream_id: Option<u32>) -> Result
     payload.extend_from_slice(&meta_len.to_be_bytes());
     payload.extend_from_slice(meta.as_bytes());
     Ok(Bytes::from(payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sinter_core::{DenyReason, NetPermissions, NetRuleSet};
+
+    fn policy(allow: &str, deny: &str) -> Permissions {
+        let parse = |rules: &str| {
+            if rules.is_empty() {
+                NetRuleSet::empty()
+            } else {
+                NetRuleSet::parse_list(rules).expect("valid rules")
+            }
+        };
+        Permissions::deny_all().with_net(NetPermissions::new(parse(allow), parse(deny)))
+    }
+
+    #[test]
+    fn check_url_accepts_underscore_hosts_and_respects_default_deny() {
+        let url = Url::parse("http://my_host:8080/path").expect("underscore host URL");
+        assert!(check_url(&Permissions::allow_all(), &url).is_ok());
+        let denied = check_url(&Permissions::deny_all(), &url).expect_err("default deny");
+        assert_eq!(denied.reason(), DenyReason::DefaultDeny);
+        let allowed = policy("my_host:8080", "");
+        assert!(check_url(&allowed, &url).is_ok());
+    }
+
+    #[test]
+    fn authorize_hop_folds_equivalent_ip_literals_into_the_policy() {
+        let deny_loopback = policy("*", "127.0.0.1");
+        for literal in [
+            "http://127.0.0.1:8080/a",
+            "http://[::ffff:127.0.0.1]:8080/a",
+            "http://[::ffff:7f00:1]:8080/a",
+            "http://[::127.0.0.1]:8080/a",
+            "http://0.0.0.0:8080/a",
+        ] {
+            let url = Url::parse(literal).expect("URL");
+            let denied = authorize_hop(&deny_loopback, &url)
+                .expect_err(&format!("{literal} must be denied"));
+            assert_eq!(denied.reason(), DenyReason::ExplicitDeny, "{literal}");
+        }
+
+        let allow_loopback = policy("127.0.0.1:8080", "");
+        let mapped = Url::parse("http://[::ffff:127.0.0.1]:8080/a").expect("URL");
+        assert!(authorize_hop(&allow_loopback, &mapped).is_ok());
+        let deny_mapped = policy("*", "[::ffff:127.0.0.1]");
+        let plain = Url::parse("http://127.0.0.1:8080/a").expect("URL");
+        assert_eq!(
+            authorize_hop(&deny_mapped, &plain).unwrap_err().reason(),
+            DenyReason::ExplicitDeny
+        );
+    }
 }

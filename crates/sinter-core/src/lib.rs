@@ -6,7 +6,9 @@
 //!   dispatch, microtask draining and polling of the host event loop;
 //! * [`OpState`]: monotonic `rid` resource table holding Rust resources only;
 //! * [`OpRegistry`] / [`OpDescriptor`] / [`OpInvocation`] / [`OpResult`]: the
-//!   synchronous op contract exposed to JavaScript as `Deno.core.ops.*`;
+//!   synchronous op contract exposed to extension bootstrap scripts under the
+//!   temporary `Deno.core.ops.*` namespace (removed after registration; the
+//!   bootstrap captures the op functions in closures);
 //! * [`Extension`]: the dependency-inversion point through which upper crates
 //!   (`sinter-web`, `sinter-node-lite`, `sinter-ts`) contribute functionality
 //!   without `sinter-core` depending on them;

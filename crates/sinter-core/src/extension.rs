@@ -2,12 +2,21 @@
 //!
 //! Extensions are registered in a fixed order on a [`crate::RuntimeCore`]:
 //!
-//! 1. every [`Extension::ops`] descriptor is added to the op registry and
-//!    exposed to JavaScript under `Deno.core.ops.<name>`;
+//! 1. every [`Extension::ops`] descriptor is added to the op registry and,
+//!    for the duration of the bootstrap script only, exposed to JavaScript
+//!    under `Deno.core.ops.<name>`; the namespace is frozen and removed again
+//!    when registration finishes (success or failure), so user code never
+//!    sees `Deno`;
 //! 2. [`Extension::on_init`] runs with exclusive access to [`OpState`] so the
 //!    extension can seed resources or extension state;
 //! 3. [`Extension::bootstrap_js`], if non-empty, is evaluated as a classic
 //!    script to install the extension's user-facing JavaScript API.
+//!
+//! Because the `Deno` namespace only exists while the bootstrap script runs,
+//! a bootstrap must capture its ops at the top level (`const ops =
+//! Deno.core.ops;`) inside closures, never look `Deno` up later. Only the ops
+//! declared by the extension being registered are bound into that temporary
+//! namespace, so a bootstrap cannot access ops from earlier extensions.
 //!
 //! Extensions never receive the VM or raw GC handles. Keeping the trait free of
 //! engine types is what allows `sinter-web`, `sinter-node-lite` and
@@ -33,8 +42,10 @@ pub trait Extension: Send + Sync {
     /// JavaScript evaluated after the ops are installed.
     ///
     /// It should only define the extension's public globals (typically thin
-    /// wrappers over `Deno.core.ops.*`) and must not rely on anything being
-    /// loaded after it.
+    /// wrappers over `Deno.core.ops.*` captured in a top-level `const ops =
+    /// Deno.core.ops;`) and must not rely on anything being loaded after it.
+    /// The `Deno` global is removed once bootstrap returns, so callbacks must
+    /// close over `ops` instead of reading `Deno` when they run.
     fn bootstrap_js(&self) -> &'static str {
         ""
     }

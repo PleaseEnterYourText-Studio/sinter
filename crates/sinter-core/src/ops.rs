@@ -1,9 +1,12 @@
 //! Synchronous and asynchronous op definitions shared by extensions.
 //!
 //! An *op* is the only way JavaScript calls into the host. Ops are registered
-//! once by an [`crate::Extension`] and exposed to JavaScript as
-//! `Deno.core.ops.<name>`; the dispatch function receives exclusive access to
-//! the core's [`OpState`] and a typed view over the call arguments.
+//! once by an [`crate::Extension`] and temporarily exposed to that extension's
+//! bootstrap script as `Deno.core.ops.<name>`; the namespace is frozen during
+//! registration and removed from `globalThis` before user code runs. Bootstrap
+//! scripts therefore capture the op functions in closures. The dispatch
+//! function receives exclusive access to the core's [`OpState`] and a typed
+//! view over the call arguments.
 //!
 //! # Contract
 //!

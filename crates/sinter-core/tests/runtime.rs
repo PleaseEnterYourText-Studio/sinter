@@ -129,6 +129,25 @@ impl Extension for PermissionExtension {
     }
 }
 
+/// Registering an extension whose bootstrap throws must still remove the
+/// temporary `Deno` namespace; the op stays in the registry (gap #6) but is
+/// unreachable from user code.
+struct FailingBootstrapExtension;
+
+impl Extension for FailingBootstrapExtension {
+    fn name(&self) -> &'static str {
+        "failing_bootstrap"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_failing_bootstrap", op_mul)]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.partial = typeof ops.op_failing_bootstrap; throw new Error('bootstrap boom'); }"
+    }
+}
+
 #[test]
 fn evaluates_scripts_and_preserves_global_state() {
     let mut core = RuntimeCore::new().expect("runtime");
@@ -317,6 +336,51 @@ fn runtime_options_seed_the_permission_snapshot_into_op_state() {
         .with_op_state(|state| state.permissions().check_net(&target))
         .expect("op state");
     assert!(result.is_ok(), "allow_all snapshot must allow the target");
+    let shared = allowed
+        .with_op_state(|state| state.permissions_shared())
+        .expect("op state");
+    assert_eq!(shared.as_ref(), &Permissions::allow_all());
+}
+
+#[test]
+fn failed_extension_registration_still_removes_deno_namespace() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    let error = core
+        .register_extension(FailingBootstrapExtension)
+        .expect_err("bootstrap must fail");
+    assert!(
+        error.to_string().contains("bootstrap boom"),
+        "unexpected error: {error}"
+    );
+
+    // The bootstrap ran and saw the op while it was registered...
+    let partial = core
+        .eval_script("partial.js", "globalThis.partial")
+        .expect("eval");
+    assert_eq!(
+        core.value_to_string(partial).expect("to string"),
+        "function"
+    );
+    // ...but the namespace is gone even on the failure path.
+    let typeof_deno = core.eval_script("t3.js", "typeof Deno").expect("eval");
+    assert_eq!(
+        core.value_to_string(typeof_deno).expect("to string"),
+        "undefined"
+    );
+    let own = core
+        .eval_script(
+            "t4.js",
+            "Object.prototype.hasOwnProperty.call(globalThis, 'Deno')",
+        )
+        .expect("eval");
+    assert_eq!(core.value_to_string(own).expect("to string"), "false");
+    let direct = core
+        .eval_script("t5.js", "Deno.core.ops.op_failing_bootstrap(1, 2)")
+        .expect_err("Deno must be unreachable after a failed bootstrap");
+    assert!(
+        direct.to_string().contains("Deno"),
+        "expected a ReferenceError naming Deno, got: {direct}"
+    );
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -338,6 +338,74 @@ fn run_allow_net_blocks_redirect_to_unauthorized_port() {
         denied.request_count(),
         0,
         "unauthorized redirect target must receive zero requests"
+    );
+}
+
+#[test]
+fn run_allow_all_with_deny_net_blocks_equivalent_loopback_addresses() {
+    let server = TestServer::start(Duration::ZERO, "should-not-arrive");
+    let port = server.addr.port();
+    let mut urls = vec![
+        format!("http://[::ffff:127.0.0.1]:{port}/mapped"),
+        format!("http://[::127.0.0.1]:{port}/compatible"),
+        format!("http://0.0.0.0:{port}/unspecified"),
+    ];
+    let localhost_hits_loopback = ("localhost", port)
+        .to_socket_addrs()
+        .map(|addresses| {
+            addresses
+                .into_iter()
+                .any(|address| address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        })
+        .unwrap_or(false);
+    if localhost_hits_loopback {
+        urls.push(format!("http://localhost:{port}/localhost"));
+    }
+    let urls_js = urls
+        .iter()
+        .map(|url| format!("'{url}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "entry.ts",
+        &format!(
+            r#"
+            const urls = [{urls_js}];
+            const failures = [];
+            for (const url of urls) {{
+                try {{
+                    await fetch(url);
+                    failures.push(url + ' resolved');
+                }} catch (error) {{
+                    if ((error as any).name !== 'PermissionDenied'
+                        || (error as any).code !== 'ERR_PERMISSION_DENIED'
+                        || !String((error as any).message).includes('(denied by --deny-net)')) {{
+                        failures.push(url + ' wrong error: ' + (error as any).name + ':' + (error as any).message);
+                    }}
+                }}
+            }}
+            if (failures.length > 0) {{
+                throw new Error(failures.join('; '));
+            }}
+            export const denied = true;
+            "#
+        ),
+    );
+
+    let mut run_args = args(dir.path().join("entry.ts"), 1);
+    run_args.permissions = Permissions::allow_all().with_net(NetPermissions::new(
+        NetRuleSet::any(),
+        NetRuleSet::parse_list("127.0.0.1").expect("valid deny rule"),
+    ));
+    let report = run(&run_args).expect("run succeeds");
+    assert_eq!(report.workers, 1);
+    assert_eq!(
+        server.request_count(),
+        0,
+        "deny-net loopback must block every equivalent spelling"
     );
 }
 

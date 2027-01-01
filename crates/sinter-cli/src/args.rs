@@ -488,6 +488,18 @@ mod tests {
                 "not a URL",
             ),
             (
+                &["sinter", "run", "--allow-net=::1", "a.ts"][..],
+                "enclosed in brackets",
+            ),
+            (
+                &["sinter", "run", "--allow-net=::1:443", "a.ts"][..],
+                "enclosed in brackets",
+            ),
+            (
+                &["sinter", "run", "--deny-net=::ffff:127.0.0.1", "a.ts"][..],
+                "enclosed in brackets",
+            ),
+            (
                 &["sinter", "run", "--allow-net=example.com:bad", "a.ts"][..],
                 "port must be a number",
             ),
@@ -599,6 +611,33 @@ mod tests {
             permissions(&["sinter", "run", "-A", "--deny-net=127.0.0.1:8080", "a.ts"]);
         assert!(allow_all_with_deny.check_net(&loopback).is_err());
         assert!(allow_all_with_deny.check_net(&other).is_ok());
+
+        // IPv6 rules require brackets; equivalent spellings canonicalize.
+        let ipv6 = permissions(&[
+            "sinter",
+            "run",
+            "--allow-net=[::ffff:127.0.0.1]:8080,[::1]:443",
+            "a.ts",
+        ]);
+        assert!(ipv6.check_net(&loopback).is_ok());
+        assert!(ipv6.check_net(&NetTarget::new("::1", 443).unwrap()).is_ok());
+        let underscore = permissions(&["sinter", "run", "--allow-net=my_host:8080", "a.ts"]);
+        assert!(
+            underscore
+                .check_net(&NetTarget::new("MY_HOST", 8080).unwrap())
+                .is_ok()
+        );
+        let deny_mapped = permissions(&[
+            "sinter",
+            "run",
+            "-A",
+            "--deny-net=[::ffff:127.0.0.1]",
+            "a.ts",
+        ]);
+        assert_eq!(
+            deny_mapped.check_net(&loopback).unwrap_err().reason(),
+            DenyReason::ExplicitDeny
+        );
     }
 
     #[cfg(unix)]

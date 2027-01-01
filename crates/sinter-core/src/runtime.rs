@@ -24,6 +24,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sinter_libjs::LibJsVm;
@@ -300,7 +301,7 @@ impl RuntimeCore {
         })?;
 
         let mut op_state = OpState::new();
-        op_state.set_extension(PERMISSIONS_EXTENSION_KEY, options.permissions);
+        op_state.set_extension(PERMISSIONS_EXTENSION_KEY, Arc::new(options.permissions));
 
         Ok(Self {
             realm_context,
@@ -322,12 +323,15 @@ impl RuntimeCore {
     /// Registers an extension: ops, `on_init`, then `bootstrap_js`.
     ///
     /// Registration follows the order documented on [`Extension`]. While the
-    /// bootstrap script runs, the registered ops are exposed through a
+    /// bootstrap script runs, this extension's ops are exposed through a
     /// temporary `globalThis.Deno.core.ops` namespace whose properties are
     /// read-only and non-configurable; the global handle is removed again
     /// before this method returns (on success and on failure), so user scripts
     /// evaluated afterwards cannot reach raw ops through `Deno`. Bootstrap
-    /// scripts are expected to capture the ops they need in closures.
+    /// scripts are expected to capture the ops they need in closures. Only
+    /// the ops declared by the extension being registered are bound into the
+    /// temporary namespace, so a bootstrap script cannot see ops from earlier
+    /// extensions (their closures already captured them).
     ///
     /// A failing `bootstrap_js` still leaves the op registry changed (gap
     /// `#6`): callers should treat the runtime as uninitialized and drop it.

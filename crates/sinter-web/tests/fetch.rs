@@ -6,7 +6,7 @@
 //! hops) as well as the JS-visible `Response`.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -1713,4 +1713,146 @@ fn fetch_deny_rule_blocks_an_otherwise_allowed_loopback_target() {
         )
     );
     assert_eq!(server.requests().len(), 0);
+}
+
+#[test]
+fn fetch_deny_ip_rule_blocks_equivalent_ipv6_and_unspecified_literals() {
+    let server = TestServer::start(|_| response(200, "OK", &[], b"should-not-arrive"));
+    let port = server.addr.port();
+    let mut urls = vec![
+        format!("http://[::ffff:127.0.0.1]:{port}/mapped"),
+        format!("http://[::ffff:7f00:1]:{port}/mapped-hex"),
+        format!("http://[0:0:0:0:0:ffff:127.0.0.1]:{port}/mapped-full"),
+        format!("http://[::127.0.0.1]:{port}/compatible"),
+        format!("http://0.0.0.0:{port}/unspecified"),
+    ];
+    // `localhost` hits the resolved-address deny check; only include it when
+    // the local resolver actually maps it to loopback.
+    let localhost_hits_loopback = ("localhost", port)
+        .to_socket_addrs()
+        .map(|addresses| {
+            addresses
+                .into_iter()
+                .any(|address| address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        })
+        .unwrap_or(false);
+    if localhost_hits_loopback {
+        urls.push(format!("http://localhost:{port}/localhost"));
+    }
+    let urls_json = serde_json::to_string(&urls).expect("JSON urls");
+
+    let mut core = net_runtime("*", "127.0.0.1");
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{ results: [], remaining: 0, done: false }};
+            (async () => {{
+                const urls = {urls_json};
+                for (const url of urls) {{
+                    try {{
+                        const response = await fetch(url);
+                        out.results.push(url + ' RESOLVED ' + response.status);
+                    }} catch (error) {{
+                        out.results.push(url + ' ' + error.name + ' ' + error.code + ' ' + error.message);
+                    }}
+                }}
+                out.done = true;
+            }})().catch((error) => {{ out.error = String(error); out.done = true; }});
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(10));
+    assert_eq!(eval_string(&mut core, "out.error || ''"), "");
+    let results = eval_string(&mut core, "out.results.join('\\n')");
+    for url in &urls {
+        let line = results
+            .lines()
+            .find(|line| line.starts_with(url.as_str()))
+            .unwrap_or_else(|| panic!("missing result for {url} in:\n{results}"));
+        assert!(
+            line.contains("PermissionDenied ERR_PERMISSION_DENIED")
+                && line.contains("(denied by --deny-net)"),
+            "expected explicit deny for {url}, got: {line}"
+        );
+    }
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "equivalent literals and localhost must never reach the server"
+    );
+}
+
+#[test]
+fn fetch_allow_ipv4_rule_permits_mapped_ipv6_spelling() {
+    let server = TestServer::start(|_| response(200, "OK", &[], b"pong"));
+    let port = server.addr.port();
+    let url = format!("http://[::ffff:127.0.0.1]:{port}/mapped");
+    let mut core = net_runtime(&format!("127.0.0.1:{port}"), "");
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{ done: false }};
+            fetch('{url}').then(
+                (response) => response.text().then((text) => {{
+                    out.status = response.status;
+                    out.text = text;
+                    out.done = true;
+                }}),
+                (error) => {{ out.error = error.name + ':' + error.message; out.done = true; }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.error || ''"), "");
+    assert_eq!(eval_string(&mut core, "out.status"), "200");
+    assert_eq!(eval_string(&mut core, "out.text"), "pong");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn fetch_redirect_to_another_hostname_is_blocked_before_the_second_request() {
+    let denied = TestServer::start(|_| response(200, "OK", &[], b"should-not-arrive"));
+    let denied_url = format!("http://localhost:{}/secret", denied.addr.port());
+    let allowed = TestServer::start(move |_| redirect(302, &denied_url));
+    let allowed_port = allowed.addr.port();
+    let start_url = format!("http://127.0.0.1:{allowed_port}/start");
+
+    let mut core = net_runtime(&format!("127.0.0.1:{allowed_port}"), "");
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{ done: false }};
+            fetch('{start_url}').then(
+                () => {{ out.outcome = 'resolved'; out.done = true; }},
+                (error) => {{
+                    out.name = error.name;
+                    out.code = error.code;
+                    out.message = error.message;
+                    out.done = true;
+                }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.outcome || ''"), "");
+    assert_eq!(eval_string(&mut core, "out.name"), "PermissionDenied");
+    assert_eq!(eval_string(&mut core, "out.code"), "ERR_PERMISSION_DENIED");
+    assert_eq!(
+        eval_string(&mut core, "out.message"),
+        format!(
+            r#"Requires net access to "localhost:{}""#,
+            denied.addr.port()
+        )
+    );
+    assert_eq!(allowed.requests().len(), 1);
+    assert_eq!(
+        denied.requests().len(),
+        0,
+        "redirect to a hostname outside the allow list must not be requested"
+    );
 }
