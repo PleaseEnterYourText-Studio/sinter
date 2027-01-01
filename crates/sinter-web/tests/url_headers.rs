@@ -423,3 +423,140 @@ fn headers_init_record_iterable_and_internal_reader() {
     );
     assert_eq!(eval_string(&mut core, "name"), "TypeError");
 }
+
+// ---------------------------------------- review regressions (Step 2a) ---
+
+#[test]
+fn url_host_setter_parses_host_and_port() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.u = new URL('http://a/');
+        u.host = 'example.com:8080';
+        globalThis.withPort = u.href;
+        u.host = 'other.example';
+        globalThis.keptPort = u.href;
+        globalThis.v = new URL('http://a:99/');
+        v.host = 'example.com:abc';
+        globalThis.badPort = v.href;
+        globalThis.w = new URL('http://a/');
+        w.host = '[::1]:8080';
+        globalThis.ipv6 = w.href;
+        globalThis.z = new URL('http://a:99/x');
+        z.host = '';
+        globalThis.emptyHost = z.href;
+        globalThis.h = new URL('http://a:9/');
+        h.hostname = 'b';
+        globalThis.hostname = h.href;
+        "#,
+    );
+    assert_all(
+        &mut core,
+        &[
+            ("withPort", "http://example.com:8080/"),
+            ("keptPort", "http://other.example:8080/"),
+            ("badPort", "http://example.com:99/"),
+            ("ipv6", "http://[::1]:8080/"),
+            ("emptyHost", "http://a:99/x"),
+            ("hostname", "http://b:9/"),
+        ],
+    );
+}
+
+#[test]
+fn url_empty_search_and_hash_markers_are_preserved() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.u = new URL('http://a/?q=1#f');
+        u.search = '';
+        globalThis.cleared = u.href;
+        u.search = '?';
+        globalThis.bareQuery = u.href + '|' + u.search;
+        u.hash = '#';
+        globalThis.bareHash = u.href + '|' + u.hash;
+        u.hash = '';
+        globalThis.hashCleared = u.href;
+        "#,
+    );
+    assert_all(
+        &mut core,
+        &[
+            ("cleared", "http://a/#f"),
+            // Bare '?' stays in href, but the getter reports "" (spec).
+            ("bareQuery", "http://a/?#f|"),
+            ("bareHash", "http://a/?#|"),
+            ("hashCleared", "http://a/?"),
+        ],
+    );
+}
+
+#[test]
+fn url_search_params_canonicalize_and_accept_primitives() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.fromUrl = new URL('http://a/?q=hello%20world&caf%C3%A9=1');
+        globalThis.canonical = fromUrl.searchParams.toString();
+        globalThis.rawSearch = fromUrl.search;
+        globalThis.fromNull = new URLSearchParams(null);
+        globalThis.fromNumber = new URLSearchParams(5);
+        globalThis.fromBool = new URLSearchParams(true);
+        globalThis.fromEmpty = new URLSearchParams(undefined);
+        "#,
+    );
+    assert_all(
+        &mut core,
+        &[
+            ("canonical", "q=hello+world&caf%C3%A9=1"),
+            // toString re-serializes without mutating the URL's raw query.
+            ("rawSearch", "?q=hello%20world&caf%C3%A9=1"),
+            ("fromNull.toString() + ':' + fromNull.size", ":0"),
+            ("fromNumber.toString()", "5="),
+            ("fromBool.toString()", "true="),
+            ("fromEmpty.toString() + ':' + fromEmpty.size", ":0"),
+        ],
+    );
+}
+
+#[test]
+fn headers_reject_invalid_init_shapes_and_hide_state() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.errors = '';
+        function check(fn) { try { fn(); } catch (e) { globalThis.errors += e.name + ','; } }
+        check(() => new Headers(5));
+        check(() => new Headers(null));
+        check(() => new Headers(true));
+        check(() => new Headers('ab'));
+        globalThis.h = new Headers({ 'X-A': '1' });
+        "#,
+    );
+    assert_eq!(
+        eval_string(&mut core, "errors"),
+        "TypeError,TypeError,TypeError,TypeError,"
+    );
+    // Internal fields are no longer writable own properties.
+    eval(
+        &mut core,
+        r#"
+        globalThis.keys = Object.keys(h).join(',');
+        // Assigning the old internal field names must not change behaviour:
+        // the real state lives in a WeakMap.
+        h.__guard = 'immutable';
+        h.__list = [];
+        globalThis.stillThere = h.get('x-a');
+        h.append('X-B', '2');
+        globalThis.appended = h.get('x-b');
+        "#,
+    );
+    assert_all(
+        &mut core,
+        &[("keys", ""), ("stillThere", "1"), ("appended", "2")],
+    );
+}

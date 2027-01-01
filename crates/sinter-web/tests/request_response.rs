@@ -331,8 +331,11 @@ fn request_from_request_applies_overrides_and_keeps_the_body() {
         });
         globalThis.over = new Request(base, { method: 'PUT', headers: { 'X-B': '2' } });
         globalThis.out = [];
-        over.text().then((text) => { globalThis.out.push(text); });
-        base.text().then((text) => { globalThis.out.push(text); });
+        over.text().then((text) => { globalThis.out.push('over:' + text); });
+        base.text().then(
+            (text) => { globalThis.out.push('base:' + text); },
+            (error) => { globalThis.out.push('base-error:' + error.name); },
+        );
         "#,
     );
     assert_all(
@@ -343,13 +346,13 @@ fn request_from_request_applies_overrides_and_keeps_the_body() {
             ("over.redirect", "manual"),
             ("over.headers.get('x-a')", "null"),
             ("over.headers.get('x-b')", "2"),
-            // The copied body carries its MIME type, so the content type is
-            // re-applied even though init.headers replaced the whole list.
-            (
-                "over.headers.get('content-type')",
-                "text/plain;charset=UTF-8",
-            ),
-            ("out.join('|')", "one|one"),
+            // Copying a Request with a body transfers the body: the input is
+            // disturbed and cannot be read any more (Matches Node).
+            ("base.bodyUsed", "true"),
+            // The content type is only defaulted when init.body is supplied;
+            // replacing the headers list drops the base content type.
+            ("over.headers.get('content-type')", "null"),
+            ("out.join('|')", "over:one|base-error:TypeError"),
         ],
     );
 }
@@ -593,6 +596,223 @@ fn request_bridge_exposes_the_fetch_ready_record() {
             ("info.credentials", "same-origin"),
             ("info.cache", "default"),
             ("errors", "TypeError"),
+        ],
+    );
+}
+
+// ---------------------------------------- review regressions (Step 2b) ---
+
+#[test]
+fn response_json_rejects_null_body_statuses() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.errors = '';
+        function check(fn) { try { fn(); } catch (e) { globalThis.errors += e.name + ','; } }
+        check(() => Response.json({ a: 1 }, { status: 204 }));
+        check(() => Response.json({ a: 1 }, { status: 205 }));
+        check(() => Response.json({ a: 1 }, { status: 304 }));
+        globalThis.okJson = Response.json({ a: 1 }, { status: 201 });
+        "#,
+    );
+    assert_eq!(
+        eval_string(&mut core, "errors"),
+        "TypeError,TypeError,TypeError,"
+    );
+    assert_all(
+        &mut core,
+        &[
+            ("okJson.status", "201"),
+            ("okJson.headers.get('content-type')", "application/json"),
+        ],
+    );
+}
+
+#[test]
+fn response_error_and_redirect_headers_are_immutable() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.errors = '';
+        function check(fn) { try { fn(); } catch (e) { globalThis.errors += e.name + ','; } }
+        const redirect = Response.redirect('https://example.com/next');
+        check(() => redirect.headers.set('location', 'https://evil.example/'));
+        check(() => redirect.headers.append('x-injected', '1'));
+        check(() => redirect.headers.delete('location'));
+        const networkError = Response.error();
+        check(() => networkError.headers.append('x', '1'));
+        globalThis.location = redirect.headers.get('location');
+        globalThis.mutable = new Response(null).headers;
+        mutable.append('x-ok', '1');
+        "#,
+    );
+    assert_eq!(
+        eval_string(&mut core, "errors"),
+        "TypeError,TypeError,TypeError,TypeError,"
+    );
+    assert_all(
+        &mut core,
+        &[
+            // The Location header cannot be rewritten after creation.
+            ("location", "https://example.com/next"),
+            ("mutable.get('x-ok')", "1"),
+        ],
+    );
+}
+
+#[test]
+fn request_rejects_credentials_in_the_url() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.errors = '';
+        function check(fn) { try { fn(); } catch (e) { globalThis.errors += e.name + ','; } }
+        check(() => new Request('https://user:pass@example.com/'));
+        check(() => new Request('https://user@example.com/'));
+        check(() => new Request(new URL('https://user:pass@example.com/')));
+        globalThis.plain = new Request('https://example.com/').url;
+        "#,
+    );
+    assert_eq!(
+        eval_string(&mut core, "errors"),
+        "TypeError,TypeError,TypeError,"
+    );
+    assert_eq!(eval_string(&mut core, "plain"), "https://example.com/");
+}
+
+#[test]
+fn request_init_validation_and_single_read() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.errors = '';
+        function check(fn) { try { fn(); } catch (e) { globalThis.errors += e.name + ','; } }
+        check(() => new Request('https://example.com/', { headers: null }));
+        check(() => new Request('https://example.com/', { window: {} }));
+        check(() => new Request('https://example.com/', { signal: 5 }));
+        globalThis.windowNull = new Request('https://example.com/', { window: null }).url;
+        "#,
+    );
+    assert_eq!(
+        eval_string(&mut core, "errors"),
+        "TypeError,TypeError,TypeError,"
+    );
+    // A getter with side effects must be read exactly once (WebIDL converts
+    // the dictionary member once before the algorithm runs).
+    eval(
+        &mut core,
+        r#"
+        let reads = 0;
+        const init = {
+            get method() {
+                reads += 1;
+                return reads === 1 ? 'POST' : 'GET';
+            },
+        };
+        globalThis.single = new Request('https://example.com/', init);
+        globalThis.reads = reads;
+        "#,
+    );
+    assert_all(
+        &mut core,
+        &[
+            ("single.method", "POST"),
+            ("reads", "1"),
+            ("windowNull", "https://example.com/"),
+        ],
+    );
+}
+
+#[test]
+fn request_signal_null_is_independent_and_copying_disturbs_the_base() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.c = new AbortController();
+        globalThis.a = new Request('https://example.com/', { signal: c.signal });
+        globalThis.b = new Request(a, { signal: null });
+        globalThis.follows = new Request(a);
+        c.abort('stop');
+        globalThis.states = [a.signal.aborted, b.signal.aborted, follows.signal.aborted].join(',');
+
+        globalThis.orig = new Request('https://example.com/', { method: 'POST', body: 'hi' });
+        globalThis.clone = orig.clone();
+        globalThis.origUsedAfterClone = orig.bodyUsed;
+        globalThis.copy = new Request(orig);
+        globalThis.origUsedAfterCopy = orig.bodyUsed;
+        globalThis.copyOut = '';
+        copy.text().then((text) => { globalThis.copyOut = text; });
+        globalThis.origRead = '';
+        orig.text().then(
+            (text) => { globalThis.origRead = 'text:' + text; },
+            (error) => { globalThis.origRead = error.name; },
+        );
+        globalThis.cloneOut = '';
+        clone.text().then((text) => { globalThis.cloneOut = text; });
+        "#,
+    );
+    assert_all(
+        &mut core,
+        &[
+            // init.signal = null stops following the base signal; omitting it
+            // keeps the dependent cascade.
+            ("states", "true,false,true"),
+            ("origUsedAfterClone", "false"),
+            ("origUsedAfterCopy", "true"),
+            ("copyOut", "hi"),
+            ("cloneOut", "hi"),
+            ("origRead", "TypeError"),
+        ],
+    );
+}
+
+#[test]
+fn request_no_cors_guard_restricts_methods_and_headers() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.errors = '';
+        function check(fn) { try { fn(); } catch (e) { globalThis.errors += e.name + ','; } }
+        check(() => new Request('https://example.com/', { mode: 'no-cors', method: 'PUT' }));
+        check(() => new Request('https://example.com/', { mode: 'no-cors', method: 'DELETE' }));
+        globalThis.r = new Request('https://example.com/', {
+            mode: 'no-cors',
+            method: 'POST',
+            headers: {
+                'X-Custom': '1',
+                'Content-Type': 'text/plain',
+                'Accept-Language': 'en-US',
+            },
+        });
+        r.headers.append('X-Later', '2');
+        r.headers.append('Content-Type', 'application/json');
+        r.headers.append('Accept', 'text/html');
+        globalThis.names = [...r.headers.keys()].join(',');
+        globalThis.contentType = r.headers.get('content-type');
+        globalThis.custom = r.headers.get('x-custom');
+        globalThis.nocors = new Request('https://example.com/', { mode: 'no-cors' }).mode;
+        // Deleting a safelisted name is allowed in no-cors mode.
+        r.headers.delete('content-type');
+        globalThis.afterDelete = [...r.headers.keys()].join(',');
+        "#,
+    );
+    assert_eq!(eval_string(&mut core, "errors"), "TypeError,TypeError,");
+    assert_all(
+        &mut core,
+        &[
+            // x-custom dropped, content-type kept as text/plain (the second
+            // append is rejected), accept added, accept-language kept.
+            ("names", "accept,accept-language,content-type"),
+            ("contentType", "text/plain"),
+            ("custom", "null"),
+            ("nocors", "no-cors"),
+            ("afterDelete", "accept,accept-language"),
         ],
     );
 }

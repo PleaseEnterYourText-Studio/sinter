@@ -261,6 +261,11 @@ pub(crate) struct PendingEntry {
 pub(crate) struct PendingPromises {
     next_id: u32,
     entries: HashMap<u32, PendingEntry>,
+    /// Number of entries that carry an `AbortHandle`. Entries without one can
+    /// never be aborted, so `take_aborted` skips scanning entirely while this
+    /// is zero (the common case when only non-cancellable async ops are in
+    /// flight).
+    cancellable: usize,
 }
 
 impl PendingPromises {
@@ -268,6 +273,7 @@ impl PendingPromises {
         Self {
             next_id: 1,
             entries: HashMap::new(),
+            cancellable: 0,
         }
     }
 
@@ -280,6 +286,9 @@ impl PendingPromises {
         self.next_id = id
             .checked_add(1)
             .expect("pending promise id space exhausted (more than u32::MAX async ops)");
+        if abort.is_some() {
+            self.cancellable += 1;
+        }
         self.entries.insert(
             id,
             PendingEntry {
@@ -300,7 +309,11 @@ impl PendingPromises {
     /// Removes and returns the root for `id`, releasing the table borrow
     /// before the caller settles the promise (which may run user code).
     pub(crate) fn take(&mut self, id: u32) -> Option<CellRoot<Promise>> {
-        self.entries.remove(&id).map(|entry| entry.root)
+        let entry = self.entries.remove(&id)?;
+        if entry.abort.is_some() {
+            self.cancellable -= 1;
+        }
+        Some(entry.root)
     }
 
     /// Marks the pending promise `id` as aborted.
@@ -320,17 +333,24 @@ impl PendingPromises {
 
     /// Removes every pending promise whose abort handle is set and returns
     /// them for rejection on the owning thread.
+    ///
+    /// One pass over the table (no intermediate id vector). With no
+    /// cancellable entries in flight the scan is skipped altogether; a
+    /// non-empty cancellable set is still scanned once per poll because
+    /// handles can be flipped through any clone (worker or JS op) without a
+    /// notification hook back into this table.
     pub(crate) fn take_aborted(&mut self) -> Vec<(u32, CellRoot<Promise>)> {
-        let aborted_ids: Vec<u32> = self
+        if self.cancellable == 0 {
+            return Vec::new();
+        }
+        let aborted: Vec<(u32, CellRoot<Promise>)> = self
             .entries
-            .iter()
-            .filter(|(_, entry)| entry.abort.as_ref().is_some_and(AbortHandle::is_aborted))
-            .map(|(id, _)| *id)
+            .extract_if(|_, entry| entry.abort.as_ref().is_some_and(AbortHandle::is_aborted))
+            .map(|(id, entry)| (id, entry.root))
             .collect();
-        aborted_ids
-            .into_iter()
-            .filter_map(|id| self.entries.remove(&id).map(|entry| (id, entry.root)))
-            .collect()
+        // Every extracted entry carried an abort handle.
+        self.cancellable -= aborted.len();
+        aborted
     }
 
     pub(crate) fn len(&self) -> usize {
