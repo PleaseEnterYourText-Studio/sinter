@@ -27,15 +27,16 @@ use std::time::Instant;
 
 use sinter_libjs::ak::Utf16String;
 use sinter_libjs::api::{
-    ArrayBufferOrder, ErrorKind, Object, PrimitiveString, Promise, Throw, ThrowCompletionOr,
-    TypedArrayBase, Uint8Array, Utf16View, Value, Vm, make_typed_array_with_buffer_witness_record,
-    typed_array_byte_length,
+    ArrayBufferOrder, Attribute, ErrorKind, Gc, Object, PrimitiveString, Promise,
+    PropertyAttributes, PropertyKey, Realm, Throw, ThrowCompletionOr, TypedArrayBase, Uint8Array,
+    Utf16View, Value, Vm, make_typed_array_with_buffer_witness_record, typed_array_byte_length,
 };
 
 use crate::abort::AbortHandle;
 use crate::async_ops::{CompletionSender, PendingPromises};
 use crate::error::SinterError;
 use crate::metrics::RuntimeMetrics;
+use crate::permissions::PermissionDenied;
 use crate::state::OpState;
 
 /// Maximum byte length accepted by [`OpInvocation::arg_bytes`].
@@ -80,6 +81,11 @@ pub enum OpError {
         /// Requested id.
         rid: u32,
     },
+    /// The operation is not allowed by the runtime's permission policy.
+    ///
+    /// Surfaces in JavaScript as an `Error` whose `name` is
+    /// `PermissionDenied` and whose `code` is `ERR_PERMISSION_DENIED`.
+    PermissionDenied(PermissionDenied),
     /// Rethrow a JavaScript value produced inside the op (for example by
     /// calling `Function.prototype.call` on a JS callback).
     Thrown(Value),
@@ -101,6 +107,11 @@ impl OpError {
         Self::Internal(message.into())
     }
 
+    /// Convenience constructor for [`OpError::PermissionDenied`].
+    pub fn permission_denied(denied: PermissionDenied) -> Self {
+        Self::PermissionDenied(denied)
+    }
+
     /// Converts this op error into a JavaScript throw for `vm`.
     ///
     /// The returned error type is the engine's `ThrowCompletionOr`, so the
@@ -120,6 +131,10 @@ impl OpError {
                 ErrorKind::TypeError,
                 format!("resource id {rid} has an unexpected type"),
             ),
+            Self::PermissionDenied(denied) => match vm.current_realm() {
+                Some(realm) => Err(Throw::new(permission_denied_value(vm, realm, &denied))),
+                None => vm.throw_completion_with_message(ErrorKind::Error, denied.to_string()),
+            },
             Self::Thrown(value) => Err(Throw::new(value)),
         }
     }
@@ -135,6 +150,7 @@ impl fmt::Display for OpError {
             Self::ResourceTypeMismatch { rid } => {
                 write!(formatter, "resource id {rid} has an unexpected type")
             }
+            Self::PermissionDenied(denied) => write!(formatter, "{denied}"),
             Self::Thrown(_) => formatter.write_str("op threw a JavaScript value"),
         }
     }
@@ -203,6 +219,41 @@ impl OpDescriptor {
 /// there is exactly one place where UTF-8 crosses into UTF-16 values.
 pub(crate) fn js_string_value(vm: &Vm, text: &str) -> Value {
     Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(text)))
+}
+
+/// Builds the `PermissionDenied` `Error` object shared by synchronous op
+/// throws and asynchronous promise rejections.
+///
+/// The instance is a plain `Error` whose `name` is `PermissionDenied` and
+/// whose `code` is `ERR_PERMISSION_DENIED`, so JS code can branch on the
+/// error name without string-matching messages.
+pub(crate) fn permission_denied_value(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    denied: &PermissionDenied,
+) -> Value {
+    let error = ErrorKind::Error.create(vm, realm, Utf16String::from_utf8(&denied.to_string()));
+    let object = error.upcast::<Object>();
+    let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
+    object.define_direct_property(
+        vm,
+        &PropertyKey::from_utf8("name"),
+        Value::from_string(PrimitiveString::create(
+            vm,
+            Utf16String::from_utf8("PermissionDenied"),
+        )),
+        attributes,
+    );
+    object.define_direct_property(
+        vm,
+        &PropertyKey::from_utf8("code"),
+        Value::from_string(PrimitiveString::create(
+            vm,
+            Utf16String::from_utf8("ERR_PERMISSION_DENIED"),
+        )),
+        attributes,
+    );
+    Value::from_object(error)
 }
 
 /// Typed view over the arguments of one op call.

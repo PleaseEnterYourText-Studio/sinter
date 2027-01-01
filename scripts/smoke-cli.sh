@@ -10,7 +10,12 @@
 #   1. top-level-await fetch across 2 workers + `--metrics` JSON shape;
 #   2. AbortController/AbortSignal rejection propagated as `signal.reason`;
 #   3. multi-file `.tsx` classic JSX + `./util` vs `./util.ts` dedup +
-#      `node:path` builtin, cold then warm `--cache-dir`.
+#      `node:path` builtin, cold then warm `--cache-dir`;
+#   4. default-deny network policy: fetch without `--allow-net` rejects with
+#      `PermissionDenied` and makes zero requests;
+#   5. `--allow-net=127.0.0.1:<port>` allows the first hop but blocks a 302
+#      redirect to an unauthorized port (`PermissionDenied`, zero requests to
+#      the redirected target).
 #
 # Usage:
 #   scripts/smoke-cli.sh
@@ -38,10 +43,15 @@ echo "==> using $BIN"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/sinter-smoke.XXXXXX")"
 SERVER_PID=""
+DENIED_SERVER_PID=""
 cleanup() {
     if [[ -n "$SERVER_PID" ]]; then
         kill "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    if [[ -n "$DENIED_SERVER_PID" ]]; then
+        kill "$DENIED_SERVER_PID" 2>/dev/null || true
+        wait "$DENIED_SERVER_PID" 2>/dev/null || true
     fi
     rm -rf "$WORK"
 }
@@ -57,6 +67,7 @@ import http.server
 import socketserver
 import sys
 import time
+import urllib.parse
 
 port_file, request_log = sys.argv[1], sys.argv[2]
 
@@ -65,6 +76,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with open(request_log, "a", encoding="utf-8") as log:
             log.write(self.path + "\n")
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/redirect":
+            params = urllib.parse.parse_qs(parsed.query)
+            target = params.get("to", [""])[0]
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path.startswith("/slow"):
             time.sleep(0.25)
         body = b"pong"
@@ -94,8 +114,13 @@ REQUEST_LOG="$WORK/requests.log"
 python3 "$WORK/server.py" "$PORT_FILE" "$REQUEST_LOG" > "$WORK/server.out" 2>&1 &
 SERVER_PID=$!
 
+DENIED_PORT_FILE="$WORK/denied-port"
+DENIED_REQUEST_LOG="$WORK/denied-requests.log"
+python3 "$WORK/server.py" "$DENIED_PORT_FILE" "$DENIED_REQUEST_LOG" > "$WORK/denied-server.out" 2>&1 &
+DENIED_SERVER_PID=$!
+
 for _ in $(seq 1 200); do
-    if [[ -s "$PORT_FILE" ]]; then
+    if [[ -s "$PORT_FILE" && -s "$DENIED_PORT_FILE" ]]; then
         break
     fi
     sleep 0.05
@@ -105,8 +130,23 @@ if [[ ! -s "$PORT_FILE" ]]; then
     cat "$WORK/server.out" >&2 || true
     exit 1
 fi
+if [[ ! -s "$DENIED_PORT_FILE" ]]; then
+    echo "FAIL: denied-target test server did not start" >&2
+    cat "$WORK/denied-server.out" >&2 || true
+    exit 1
+fi
 PORT="$(cat "$PORT_FILE")"
+DENIED_PORT="$(cat "$DENIED_PORT_FILE")"
 URL="http://127.0.0.1:${PORT}"
+DENIED_URL="http://127.0.0.1:${DENIED_PORT}"
+
+count_lines() {
+    if [[ -f "$1" ]]; then
+        wc -l < "$1" | tr -d ' '
+    else
+        echo 0
+    fi
+}
 
 passed=0
 failed=0
@@ -152,7 +192,7 @@ export const ok = true;
 EOF
 
     local metrics
-    metrics="$("$BIN" run --workers 2 --metrics "$WORK/fetch/entry.ts")"
+    metrics="$("$BIN" run --workers 2 --allow-net="127.0.0.1:${PORT}" --metrics "$WORK/fetch/entry.ts")"
 
     python3 - "$metrics" <<'PY'
 import json
@@ -177,7 +217,7 @@ assert rss is None or (isinstance(rss, int) and rss > 0), data
 PY
 
     local requests
-    requests="$(wc -l < "$REQUEST_LOG" | tr -d ' ')"
+    requests="$(count_lines "$REQUEST_LOG")"
     if [[ "$requests" -ne 2 ]]; then
         echo "expected 2 fetch requests (one per worker), saw ${requests}" >&2
         return 1
@@ -207,7 +247,7 @@ if (caught !== controller.signal.reason) {
 export const aborted = true;
 EOF
 
-    "$BIN" run --workers 2 "$WORK/abort/entry.ts"
+    "$BIN" run --workers 2 --allow-net="127.0.0.1:${PORT}" "$WORK/abort/entry.ts"
 }
 
 # --------------------------------------------------------- scenario 3: tsx --
@@ -276,9 +316,83 @@ EOF
     "$BIN" run --workers 2 --cache-dir "$cache" "$WORK/tsx/src/entry.tsx"
 }
 
+# ------------------------------------- scenario 4: default-deny network --
+scenario_default_deny_network() {
+    local before after
+    before="$(count_lines "$REQUEST_LOG")"
+    mkdir -p "$WORK/deny"
+    cat > "$WORK/deny/entry.ts" <<EOF
+let caught: any = null;
+try {
+    await fetch('${URL}/ping');
+    throw new Error('fetch should have been denied');
+} catch (error) {
+    caught = error;
+}
+if (!caught || caught.name !== 'PermissionDenied') {
+    throw new Error('expected PermissionDenied, got ' + caught);
+}
+if (caught.code !== 'ERR_PERMISSION_DENIED') {
+    throw new Error('unexpected code: ' + caught.code);
+}
+if (!String(caught.message).startsWith('Requires net access to "127.0.0.1:${PORT}"')) {
+    throw new Error('unexpected message: ' + caught.message);
+}
+export const denied = true;
+EOF
+    "$BIN" run --workers 2 "$WORK/deny/entry.ts"
+    after="$(count_lines "$REQUEST_LOG")"
+    if [[ "$after" -ne "$before" ]]; then
+        echo "denied fetch reached the server (${before} -> ${after})" >&2
+        return 1
+    fi
+}
+
+# ---------------------------------- scenario 5: redirect cross-target -----
+scenario_redirect_cross_target_denied() {
+    local before_allowed before_denied
+    before_allowed="$(count_lines "$REQUEST_LOG")"
+    before_denied="$(count_lines "$DENIED_REQUEST_LOG")"
+    mkdir -p "$WORK/redirect"
+    cat > "$WORK/redirect/entry.ts" <<EOF
+let caught: any = null;
+try {
+    await fetch('${URL}/redirect?to=${DENIED_URL}/secret');
+    throw new Error('redirect should have been denied');
+} catch (error) {
+    caught = error;
+}
+if (!caught || caught.name !== 'PermissionDenied') {
+    throw new Error('expected PermissionDenied, got ' + caught);
+}
+if (caught.code !== 'ERR_PERMISSION_DENIED') {
+    throw new Error('unexpected code: ' + caught.code);
+}
+const expected = 'Requires net access to "127.0.0.1:${DENIED_PORT}"';
+if (!String(caught.message).includes(expected)) {
+    throw new Error('unexpected message: ' + caught.message);
+}
+export const blocked = true;
+EOF
+    "$BIN" run --workers 1 --allow-net="127.0.0.1:${PORT}" "$WORK/redirect/entry.ts"
+    local after_allowed after_denied
+    after_allowed="$(count_lines "$REQUEST_LOG")"
+    after_denied="$(count_lines "$DENIED_REQUEST_LOG")"
+    if [[ "$after_allowed" -ne $((before_allowed + 1)) ]]; then
+        echo "expected exactly one request to the allowed server (${before_allowed} -> ${after_allowed})" >&2
+        return 1
+    fi
+    if [[ "$after_denied" -ne "$before_denied" ]]; then
+        echo "unauthorized redirect target received a request (${before_denied} -> ${after_denied})" >&2
+        return 1
+    fi
+}
+
 run_scenario "fetch + --metrics (2 workers)" scenario_fetch_metrics
 run_scenario "AbortSignal rejection (2 workers)" scenario_abort_error
 run_scenario ".tsx + node builtins + disk cache (2 workers)" scenario_tsx_and_cache
+run_scenario "default-deny network permission (2 workers)" scenario_default_deny_network
+run_scenario "redirect to unauthorized target blocked" scenario_redirect_cross_target_denied
 
 echo
 echo "Smoke summary: ${passed} passed, ${failed} failed"

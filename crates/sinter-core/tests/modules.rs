@@ -461,7 +461,7 @@ impl Extension for AsyncExtension {
     }
 
     fn bootstrap_js(&self) -> &'static str {
-        "globalThis.later = (ms) => Deno.core.ops.op_later(ms);"
+        "{ const ops = Deno.core.ops; globalThis.later = (ms) => ops.op_later(ms); }"
     }
 }
 

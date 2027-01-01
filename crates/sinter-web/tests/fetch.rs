@@ -12,13 +12,32 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use sinter_core::{RuntimeCore, Value};
+use sinter_core::{NetPermissions, NetRuleSet, Permissions, RuntimeCore, RuntimeOptions, Value};
 use sinter_web::WebExtension;
 
 fn runtime() -> RuntimeCore {
-    let mut core = RuntimeCore::new().expect("runtime");
+    runtime_with(Permissions::allow_all())
+}
+
+fn runtime_with(permissions: Permissions) -> RuntimeCore {
+    let mut core = RuntimeCore::with_options(RuntimeOptions::new().with_permissions(permissions))
+        .expect("runtime");
     core.register_extension(WebExtension).expect("register web");
     core
+}
+
+fn net_runtime(allow: &str, deny: &str) -> RuntimeCore {
+    let allow = if allow.is_empty() {
+        NetRuleSet::empty()
+    } else {
+        NetRuleSet::parse_list(allow).expect("valid allow rules")
+    };
+    let deny = if deny.is_empty() {
+        NetRuleSet::empty()
+    } else {
+        NetRuleSet::parse_list(deny).expect("valid deny rules")
+    };
+    runtime_with(Permissions::deny_all().with_net(NetPermissions::new(allow, deny)))
 }
 
 fn eval(core: &mut RuntimeCore, source: &str) -> Value {
@@ -1568,4 +1587,130 @@ fn fetch_cloned_response_tees_the_network_body_stream() {
     assert_eq!(eval_string(&mut core, "out.usedAfter"), "true,true");
     assert_eq!(eval_string(&mut core, "web.__bodyStreamCount()"), "0");
     assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn fetch_without_net_permission_rejects_with_permission_denied() {
+    let server = TestServer::start(|_| response(200, "OK", &[], b"should-not-arrive"));
+    let url = server.url("/denied");
+    let mut core = runtime_with(Permissions::deny_all());
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{url}').then(
+                () => {{ out.outcome = 'resolved'; out.done = true; }},
+                (error) => {{
+                    out.isError = error instanceof Error;
+                    out.name = error.name;
+                    out.code = error.code;
+                    out.message = error.message;
+                    out.done = true;
+                }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.outcome || ''"), "");
+    assert_eq!(eval_string(&mut core, "out.isError"), "true");
+    assert_eq!(eval_string(&mut core, "out.name"), "PermissionDenied");
+    assert_eq!(eval_string(&mut core, "out.code"), "ERR_PERMISSION_DENIED");
+    assert_eq!(
+        eval_string(&mut core, "out.message"),
+        format!(
+            r#"Requires net access to "127.0.0.1:{}""#,
+            server.addr.port()
+        )
+    );
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "a denied fetch must not open a connection"
+    );
+}
+
+#[test]
+fn fetch_redirect_to_unauthorized_target_is_blocked_before_the_second_request() {
+    let denied = TestServer::start(|_| response(200, "OK", &[], b"should-not-arrive"));
+    let denied_url = denied.url("/secret");
+    let allowed = TestServer::start(move |_| redirect(302, &denied_url));
+    let allowed_port = allowed.addr.port();
+    let allowed_url = allowed.url("/start");
+
+    let mut core = net_runtime(&format!("127.0.0.1:{allowed_port}"), "");
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{allowed_url}').then(
+                () => {{ out.outcome = 'resolved'; out.done = true; }},
+                (error) => {{
+                    out.isError = error instanceof Error;
+                    out.name = error.name;
+                    out.code = error.code;
+                    out.message = error.message;
+                    out.done = true;
+                }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.outcome || ''"), "");
+    assert_eq!(eval_string(&mut core, "out.name"), "PermissionDenied");
+    assert_eq!(eval_string(&mut core, "out.code"), "ERR_PERMISSION_DENIED");
+    assert_eq!(
+        eval_string(&mut core, "out.message"),
+        format!(
+            r#"Requires net access to "127.0.0.1:{}""#,
+            denied.addr.port()
+        )
+    );
+    assert_eq!(
+        allowed.requests().len(),
+        1,
+        "the authorized first hop should be requested once"
+    );
+    assert_eq!(
+        denied.requests().len(),
+        0,
+        "the unauthorized redirect target must receive zero requests"
+    );
+}
+
+#[test]
+fn fetch_deny_rule_blocks_an_otherwise_allowed_loopback_target() {
+    let server = TestServer::start(|_| response(200, "OK", &[], b"should-not-arrive"));
+    let url = server.url("/denied");
+    let mut core = net_runtime("*", "127.0.0.1");
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{url}').then(
+                () => {{ out.outcome = 'resolved'; out.done = true; }},
+                (error) => {{
+                    out.name = error.name;
+                    out.message = error.message;
+                    out.done = true;
+                }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.outcome || ''"), "");
+    assert_eq!(eval_string(&mut core, "out.name"), "PermissionDenied");
+    assert_eq!(
+        eval_string(&mut core, "out.message"),
+        format!(
+            r#"Requires net access to "127.0.0.1:{}" (denied by --deny-net)"#,
+            server.addr.port()
+        )
+    );
+    assert_eq!(server.requests().len(), 0);
 }

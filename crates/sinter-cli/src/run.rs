@@ -213,9 +213,12 @@ pub fn run(args: &RunArgs) -> Result<RunReport, CliError> {
     let jit_mode = args.jit.unwrap_or_else(JitMode::from_env);
     // Freeze the process-wide JIT mode on the main thread before any worker
     // thread exists, so `LIBJS_JIT` is written while the process is still
-    // single-threaded.
+    // single-threaded. The permission snapshot is immutable plain data and is
+    // cloned into each worker's own `RuntimeOptions`; workers never share
+    // mutable permission state.
     let runtime_options = RuntimeOptions::new()
         .with_jit(jit_mode)
+        .with_permissions(args.permissions.clone())
         .prepare()
         .map_err(|error| CliError::Config(format!("failed to configure JIT mode: {error}")))?;
 
@@ -234,10 +237,11 @@ pub fn run(args: &RunArgs) -> Result<RunReport, CliError> {
             let mut handles = Vec::with_capacity(workers);
             for index in 0..workers {
                 let graph = &host_graph;
+                let worker_options = runtime_options.clone();
                 let handle = std::thread::Builder::new()
                     .name(format!("sinter-worker-{index}"))
                     .spawn_scoped(scope, move || {
-                        worker_main(index, graph, runtime_options, timeout)
+                        worker_main(index, graph, worker_options, timeout)
                     })
                     .map_err(|source| CliError::Io {
                         context: "spawn a worker thread",

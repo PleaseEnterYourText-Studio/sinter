@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Week 6 benchmark driver for sinter (debug + release profiles).
+"""Benchmark driver for sinter (debug + release profiles).
 
 Runs the SAME pure-ESM workload (``benches/workload/route_handler.mjs``) on:
 
-* ``sinter run --workers 1 --jit off --metrics`` (debug and release binaries)
-* ``sinter run --workers 1 --jit on  --metrics`` (debug and release binaries)
+* ``sinter run --allow-net=127.0.0.1:<port> --workers 1 --jit off --metrics``
+  (debug and release binaries)
+* ``sinter run --allow-net=127.0.0.1:<port> --workers 1 --jit on  --metrics``
+  (debug and release binaries)
 * Node.js 22 (``node``)
 * Bun (reported as ``N/A (not installed)`` when missing)
 
@@ -655,6 +657,7 @@ def main(argv: list[str]) -> int:
                     command = [
                         str(sinter_bin),
                         "run",
+                        f"--allow-net=127.0.0.1:{port}",
                         "--workers",
                         str(args.workers),
                         "--jit",

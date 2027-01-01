@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sinter_core::{
-    AbortHandle, CompletionError, CompletionSendError, CompletionValue, Extension, JitMode,
-    OpDescriptor, OpError, OpInvocation, OpResult, OpState, RuntimeCore, RuntimeOptions,
-    SinterError, Value,
+    AbortHandle, CompletionError, CompletionSendError, CompletionValue, DenyReason, Extension,
+    JitMode, NetTarget, OpDescriptor, OpError, OpInvocation, OpResult, OpState, PermissionDenied,
+    Permissions, RuntimeCore, RuntimeOptions, SinterError, Value,
 };
 
 fn op_add(_: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<OpResult, OpError> {
@@ -67,19 +67,65 @@ impl Extension for DemoExtension {
 
     fn bootstrap_js(&self) -> &'static str {
         r#"
+        const ops = Deno.core.ops;
         globalThis.demo = {
-            add: (a, b) => Deno.core.ops.op_add(a, b),
-            store: (text) => Deno.core.ops.op_store(text),
-            close: (rid) => Deno.core.ops.op_close(rid),
-            fail: () => Deno.core.ops.op_fail(),
-            defer: () => Deno.core.ops.op_defer(),
-            echoBytes: (bytes) => Deno.core.ops.op_echo_bytes(bytes),
+            add: (a, b) => ops.op_add(a, b),
+            store: (text) => ops.op_store(text),
+            close: (rid) => ops.op_close(rid),
+            fail: () => ops.op_fail(),
+            defer: () => ops.op_defer(),
+            echoBytes: (bytes) => ops.op_echo_bytes(bytes),
         };
         "#
     }
 
     fn on_init(&self, state: &mut OpState) {
         let _ = state.set_extension("demo_initialized", true);
+    }
+}
+
+fn op_mul(_: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<OpResult, OpError> {
+    let a = invocation.arg_i32(0)?;
+    let b = invocation.arg_i32(1)?;
+    Ok(OpResult::Sync(Value::from_i32(a * b)))
+}
+
+struct ShadowExtension;
+
+impl Extension for ShadowExtension {
+    fn name(&self) -> &'static str {
+        "shadow"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_mul", op_mul)]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.shadow = { mul: (a, b) => ops.op_mul(a, b) }; }"
+    }
+}
+
+fn op_denied(_: &mut OpState, _: &mut OpInvocation<'_>) -> Result<OpResult, OpError> {
+    Err(OpError::permission_denied(PermissionDenied::new(
+        "example.com:443",
+        DenyReason::DefaultDeny,
+    )))
+}
+
+struct PermissionExtension;
+
+impl Extension for PermissionExtension {
+    fn name(&self) -> &'static str {
+        "permission"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_denied", op_denied)]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.permissionApi = { denied: () => ops.op_denied() }; }"
     }
 }
 
@@ -154,16 +200,30 @@ fn extension_ops_resources_and_bootstrap_work() {
     assert_eq!(core.ops().len(), 6);
     assert!(core.ops().get("op_add").is_some());
 
-    // Bootstrap installed the JS facade over Deno.core.ops.
+    // Bootstrap installed the JS facade over the temporary ops namespace and
+    // captured the op functions in closures.
     let value = core
         .eval_script("add.js", "demo.add(20, 22)")
         .expect("eval");
     assert_eq!(value.as_i32(), 42);
-    // Ops are also directly reachable through Deno.core.ops.
-    let value = core
-        .eval_script("direct.js", "Deno.core.ops.op_add(1, 2)")
+    // The global `Deno` handle is removed once bootstrap finishes: user code
+    // cannot reach raw ops through `Deno.core.ops`.
+    let value = core.eval_script("direct.js", "typeof Deno").expect("eval");
+    assert_eq!(core.value_to_string(value).expect("to string"), "undefined");
+    let has_deno = core
+        .eval_script(
+            "has-deno.js",
+            "Object.prototype.hasOwnProperty.call(globalThis, 'Deno')",
+        )
         .expect("eval");
-    assert_eq!(value.as_i32(), 3);
+    assert!(!has_deno.as_bool());
+    let error = core
+        .eval_script("direct.js", "Deno.core.ops.op_add(1, 2)")
+        .expect_err("raw ops namespace must be unreachable");
+    assert!(
+        error.to_string().contains("Deno"),
+        "expected a reference error naming Deno, got: {error}"
+    );
 
     // on_init seeded extension state.
     let seeded = core
@@ -201,6 +261,133 @@ fn extension_ops_resources_and_bootstrap_work() {
         Some("second")
     );
     assert_eq!(core.resource_count().expect("count"), 0);
+}
+
+#[test]
+fn ops_namespace_removal_survives_user_shadowing_and_second_extension() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(DemoExtension).expect("register");
+    let typeof_deno = core.eval_script("t1.js", "typeof Deno").expect("eval");
+    assert_eq!(
+        core.value_to_string(typeof_deno).expect("to string"),
+        "undefined"
+    );
+
+    // User code running between registrations may define its own `Deno`; the
+    // host bootstrap namespace must still override it, work, and be removed
+    // again once the second extension has bootstrapped.
+    core.eval_script(
+        "shadow.js",
+        "globalThis.Deno = { core: { ops: { op_mul: () => -1 } } };",
+    )
+    .expect("user script");
+    core.register_extension(ShadowExtension)
+        .expect("second extension registers");
+    let typeof_deno = core.eval_script("t2.js", "typeof Deno").expect("eval");
+    assert_eq!(
+        core.value_to_string(typeof_deno).expect("to string"),
+        "undefined"
+    );
+    let product = core
+        .eval_script("mul.js", "shadow.mul(6, 7)")
+        .expect("eval");
+    assert_eq!(product.as_i32(), 42);
+    let sum = core
+        .eval_script("add.js", "demo.add(20, 22)")
+        .expect("eval");
+    assert_eq!(sum.as_i32(), 42);
+}
+
+#[test]
+fn runtime_options_seed_the_permission_snapshot_into_op_state() {
+    let target = NetTarget::new("example.com", 443).expect("target");
+
+    {
+        let denied = RuntimeCore::new().expect("runtime");
+        let result = denied
+            .with_op_state(|state| state.permissions().check_net(&target))
+            .expect("op state");
+        assert!(result.is_err(), "default runtime must be deny-all");
+    }
+
+    let allowed =
+        RuntimeCore::with_options(RuntimeOptions::new().with_permissions(Permissions::allow_all()))
+            .expect("runtime");
+    let result = allowed
+        .with_op_state(|state| state.permissions().check_net(&target))
+        .expect("op state");
+    assert!(result.is_ok(), "allow_all snapshot must allow the target");
+}
+
+#[test]
+fn permission_denied_maps_to_a_named_javascript_error() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(DemoExtension).expect("register");
+    core.register_extension(PermissionExtension)
+        .expect("register permission extension");
+
+    let sync = core
+        .eval_script(
+            "denied-sync.js",
+            r#"
+            (() => {
+                try {
+                    permissionApi.denied();
+                    return 'no-throw';
+                } catch (error) {
+                    return [
+                        error instanceof Error,
+                        error.name,
+                        error.code,
+                        error.message,
+                    ].join('|');
+                }
+            })()
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(
+        core.value_to_string(sync).expect("to string"),
+        r#"true|PermissionDenied|ERR_PERMISSION_DENIED|Requires net access to "example.com:443""#
+    );
+
+    core.eval_script(
+        "denied-async.js",
+        r#"
+        globalThis.asyncDenied = '';
+        demo.defer().catch((error) => {
+            globalThis.asyncDenied = [
+                error instanceof Error,
+                error.name,
+                error.code,
+                error.message,
+            ].join('|');
+        });
+        "#,
+    )
+    .expect("eval");
+    let promise_id = core
+        .with_op_state(|state| state.extension::<u32>("last_promise_id").copied())
+        .expect("op state")
+        .expect("op_defer stored its id");
+    core.completion_sender()
+        .reject(
+            promise_id,
+            CompletionError::permission_denied(PermissionDenied::new(
+                "127.0.0.1:9",
+                DenyReason::ExplicitDeny,
+            )),
+        )
+        .expect("reject");
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 1);
+    let async_denied = core
+        .eval_script("denied-async-read.js", "asyncDenied")
+        .expect("eval");
+    assert_eq!(
+        core.value_to_string(async_denied).expect("to string"),
+        r#"true|PermissionDenied|ERR_PERMISSION_DENIED|Requires net access to "127.0.0.1:9" (denied by --deny-net)"#
+    );
 }
 
 #[test]
@@ -585,9 +772,10 @@ impl Extension for CancelExtension {
 
     fn bootstrap_js(&self) -> &'static str {
         r#"
+        const ops = Deno.core.ops;
         globalThis.cancelDemo = {
-            defer: () => Deno.core.ops.op_defer_cancellable(),
-            cancelLast: () => Deno.core.ops.op_cancel_last(),
+            defer: () => ops.op_defer_cancellable(),
+            cancelLast: () => ops.op_cancel_last(),
         };
         "#
     }
@@ -908,9 +1096,10 @@ impl Extension for LeakExtension {
 
     fn bootstrap_js(&self) -> &'static str {
         r#"
+        const ops = Deno.core.ops;
         globalThis.leakDemo = {
-            store: () => Deno.core.ops.op_store_tracked(),
-            close: (rid) => Deno.core.ops.op_close_tracked(rid),
+            store: () => ops.op_store_tracked(),
+            close: (rid) => ops.op_close_tracked(rid),
         };
         "#
     }

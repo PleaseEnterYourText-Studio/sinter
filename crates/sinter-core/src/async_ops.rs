@@ -41,6 +41,7 @@ use std::time::Instant;
 use sinter_libjs::api::{CellRoot, Gc, Promise, Value};
 
 use crate::abort::AbortHandle;
+use crate::permissions::PermissionDenied;
 
 /// Capacity of the completion channel of one runtime.
 ///
@@ -96,6 +97,9 @@ pub enum CompletionError {
     /// Reject with an `AbortError` (for example because the operation was
     /// cancelled and the worker observed it before completing).
     Abort(String),
+    /// Reject with a `PermissionDenied` error carrying the structured denial
+    /// (for example when a redirect hop fails the network policy check).
+    PermissionDenied(PermissionDenied),
 }
 
 impl CompletionError {
@@ -117,6 +121,11 @@ impl CompletionError {
     /// Creates an `AbortError` rejection.
     pub fn abort(message: impl Into<String>) -> Self {
         Self::Abort(message.into())
+    }
+
+    /// Creates a `PermissionDenied` rejection.
+    pub fn permission_denied(denied: PermissionDenied) -> Self {
+        Self::PermissionDenied(denied)
     }
 }
 

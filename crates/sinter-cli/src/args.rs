@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use sinter_core::JitMode;
+use sinter_core::{JitMode, NetPermissions, NetRuleSet, Permissions};
 
 /// Hard upper bound on `--workers`.
 ///
@@ -31,6 +31,9 @@ options:
   --jit <on|off>      process-wide JIT mode (default: LIBJS_JIT or on)
   --timeout-ms <ms>   fail when module execution does not settle within <ms>
   --metrics           print a JSON run report to stdout
+  --allow-net[=<list>] allow network access (all, or comma-separated host[:port] rules)
+  --deny-net[=<list>]  deny network access (all, or comma-separated host[:port] rules)
+  -A, --allow-all     allow all permissions (currently network)
   -h, --help          print this help";
 
 /// Result of parsing the command line.
@@ -61,6 +64,9 @@ pub struct RunArgs {
     /// Optional wall-clock budget for evaluating the module graph and draining
     /// pending async work.
     pub timeout: Option<Duration>,
+    /// Permission snapshot handed to every worker runtime. Defaults to
+    /// fail-closed (`Permissions::deny_all()`).
+    pub permissions: Permissions,
 }
 
 impl RunArgs {
@@ -158,6 +164,9 @@ where
     let mut cache_dir: Option<PathBuf> = None;
     let mut jit: Option<JitMode> = None;
     let mut timeout: Option<Duration> = None;
+    let mut allow_all = false;
+    let mut net_allow = NetRuleSet::empty();
+    let mut net_deny = NetRuleSet::empty();
 
     let mut args = args.into_iter();
     let mut positional_only = false;
@@ -214,6 +223,20 @@ where
                 }
                 metrics = true;
             }
+            "--allow-all" | "-A" => {
+                if inline_value.is_some() {
+                    return Err(ArgsError::new(format!("{flag} does not take a value")));
+                }
+                allow_all = true;
+            }
+            "--allow-net" => match inline_value {
+                None => net_allow.extend(NetRuleSet::any()),
+                Some(value) => net_allow.extend(parse_net_rules(flag, value)?),
+            },
+            "--deny-net" => match inline_value {
+                None => net_deny.extend(NetRuleSet::any()),
+                Some(value) => net_deny.extend(parse_net_rules(flag, value)?),
+            },
             _ => {
                 return Err(ArgsError::new(format!("unknown option `{flag}`")));
             }
@@ -221,6 +244,16 @@ where
     }
 
     let entry = entry.ok_or_else(|| ArgsError::new("missing entry module"))?;
+    let net = if allow_all {
+        NetPermissions::new(NetRuleSet::any(), net_deny)
+    } else {
+        NetPermissions::new(net_allow, net_deny)
+    };
+    let permissions = if allow_all {
+        Permissions::allow_all().with_net(net)
+    } else {
+        Permissions::deny_all().with_net(net)
+    };
     Ok(Invocation::Run(RunArgs {
         entry,
         workers,
@@ -228,7 +261,19 @@ where
         cache_dir,
         jit,
         timeout,
+        permissions,
     }))
+}
+
+/// Parses the comma-separated rule list of `--allow-net` / `--deny-net`.
+fn parse_net_rules(flag: &str, value: &str) -> Result<NetRuleSet, ArgsError> {
+    if value.is_empty() {
+        return Err(ArgsError::new(format!(
+            "{flag} requires a non-empty rule list (omit `=` to allow/deny all)"
+        )));
+    }
+    NetRuleSet::parse_list(value)
+        .map_err(|error| ArgsError::new(format!("invalid value for {flag}: {error}")))
 }
 
 /// Splits `--flag=value` into `("--flag", Some("value"))`.
@@ -315,6 +360,7 @@ fn parse_jit(value: &str) -> Result<JitMode, ArgsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sinter_core::{DenyReason, NetTarget};
 
     fn parse(args: &[&str]) -> Result<Invocation, ArgsError> {
         parse_args(args.iter().map(|s| (*s).to_owned()))
@@ -334,6 +380,7 @@ mod tests {
         assert_eq!(run.cache_dir, None);
         assert_eq!(run.jit, None);
         assert_eq!(run.timeout, None);
+        assert_eq!(run.permissions, Permissions::deny_all());
     }
 
     #[test]
@@ -432,6 +479,30 @@ mod tests {
                 &["sinter", "run", "--cache-dir", "", "a.ts"][..],
                 "non-empty path",
             ),
+            (
+                &["sinter", "run", "--allow-net=", "a.ts"][..],
+                "non-empty rule list",
+            ),
+            (
+                &["sinter", "run", "--allow-net=http://example.com", "a.ts"][..],
+                "not a URL",
+            ),
+            (
+                &["sinter", "run", "--allow-net=example.com:bad", "a.ts"][..],
+                "port must be a number",
+            ),
+            (
+                &["sinter", "run", "--deny-net=", "a.ts"][..],
+                "non-empty rule list",
+            ),
+            (
+                &["sinter", "run", "-A=1", "a.ts"][..],
+                "does not take a value",
+            ),
+            (
+                &["sinter", "run", "--allow-all=1", "a.ts"][..],
+                "does not take a value",
+            ),
         ] {
             let error = parse(args).expect_err(&format!("{args:?} should fail"));
             assert!(
@@ -439,6 +510,95 @@ mod tests {
                 "{args:?}: expected `{needle}` in `{error}`"
             );
         }
+    }
+
+    #[test]
+    fn parses_network_permission_flags() {
+        fn permissions(args: &[&str]) -> Permissions {
+            let Invocation::Run(run) = parse(args).expect("parse") else {
+                panic!("expected run");
+            };
+            run.permissions
+        }
+
+        let loopback = NetTarget::new("127.0.0.1", 8080).expect("target");
+        let other = NetTarget::new("example.com", 443).expect("target");
+
+        // Default is fail-closed.
+        let default = permissions(&["sinter", "run", "a.ts"]);
+        assert_eq!(default, Permissions::deny_all());
+        assert_eq!(
+            default.check_net(&loopback).unwrap_err().reason(),
+            DenyReason::DefaultDeny
+        );
+
+        // Bare --allow-net allows every network target.
+        let all = permissions(&["sinter", "run", "--allow-net", "a.ts"]);
+        assert_eq!(all, Permissions::allow_all());
+        assert!(all.check_net(&loopback).is_ok());
+
+        // --allow-net=<list> allows only listed targets/ports.
+        let listed = permissions(&[
+            "sinter",
+            "run",
+            "--allow-net=127.0.0.1:8080,example.com",
+            "a.ts",
+        ]);
+        assert!(listed.check_net(&loopback).is_ok());
+        assert!(
+            listed
+                .check_net(&NetTarget::new("127.0.0.1", 8081).unwrap())
+                .is_err()
+        );
+        assert!(listed.check_net(&other).is_ok());
+        assert!(
+            listed
+                .check_net(&NetTarget::new("other.test", 443).unwrap())
+                .is_err()
+        );
+
+        // Repeated flags accumulate.
+        let repeated = permissions(&[
+            "sinter",
+            "run",
+            "--allow-net=127.0.0.1:8080",
+            "--allow-net=example.com:443",
+            "a.ts",
+        ]);
+        assert!(repeated.check_net(&loopback).is_ok());
+        assert!(repeated.check_net(&other).is_ok());
+
+        // Deny wins over allow, including allow-all.
+        let denied = permissions(&[
+            "sinter",
+            "run",
+            "--allow-net",
+            "--deny-net=127.0.0.1",
+            "a.ts",
+        ]);
+        let error = denied.check_net(&loopback).expect_err("deny wins");
+        assert_eq!(error.reason(), DenyReason::ExplicitDeny);
+        assert!(denied.check_net(&other).is_ok());
+
+        let deny_all_net = permissions(&["sinter", "run", "--deny-net", "a.ts"]);
+        assert_eq!(
+            deny_all_net.check_net(&other).unwrap_err().reason(),
+            DenyReason::ExplicitDeny
+        );
+
+        // -A and --allow-all allow all permissions.
+        assert_eq!(
+            permissions(&["sinter", "run", "-A", "a.ts"]),
+            Permissions::allow_all()
+        );
+        assert_eq!(
+            permissions(&["sinter", "run", "--allow-all", "a.ts"]),
+            Permissions::allow_all()
+        );
+        let allow_all_with_deny =
+            permissions(&["sinter", "run", "-A", "--deny-net=127.0.0.1:8080", "a.ts"]);
+        assert!(allow_all_with_deny.check_net(&loopback).is_err());
+        assert!(allow_all_with_deny.check_net(&other).is_ok());
     }
 
     #[cfg(unix)]

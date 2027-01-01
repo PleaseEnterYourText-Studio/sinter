@@ -63,6 +63,7 @@ mod extension;
 mod metrics;
 mod module;
 mod ops;
+mod permissions;
 mod runtime;
 mod state;
 
@@ -75,6 +76,10 @@ pub use metrics::RuntimeMetrics;
 pub use module::{BuiltinModules, HostModule, HostModuleGraph};
 pub use ops::{
     MAX_SYNC_OP_BYTES, OpDescriptor, OpDispatch, OpError, OpInvocation, OpRegistry, OpResult,
+};
+pub use permissions::{
+    DenyReason, HostPattern, NetPermissions, NetRuleSet, NetTarget, PermissionDenied,
+    PermissionParseError, Permissions,
 };
 pub use runtime::{RuntimeCore, RuntimeOptions};
 pub use state::OpState;

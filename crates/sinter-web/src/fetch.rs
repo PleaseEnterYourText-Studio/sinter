@@ -112,7 +112,8 @@ use bytes::Bytes;
 use serde_json::json;
 use sinter_core::{
     AbortHandle, CompletionError, CompletionSendError, CompletionSender, CompletionValue,
-    OpDescriptor, OpError, OpInvocation, OpResult, OpState, Value,
+    DenyReason, NetTarget, OpDescriptor, OpError, OpInvocation, OpResult, OpState,
+    PermissionDenied, Permissions, Value,
 };
 
 /// Extension-state key under which the per-runtime `ureq::Agent` (connection
@@ -494,6 +495,8 @@ fn op_fetch(state: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<Op
             url.scheme()
         )));
     }
+    let permissions = state.permissions().clone();
+    check_url(&permissions, &url).map_err(OpError::permission_denied)?;
     let method = validate_method(&method)?;
     let headers = parse_headers(&headers_json)?;
     let body = match body_wire {
@@ -517,6 +520,7 @@ fn op_fetch(state: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<Op
         headers,
         body,
         redirect,
+        permissions,
     };
     let worker_handle = handle.clone();
     let worker_streams = Arc::downgrade(&streams);
@@ -733,6 +737,23 @@ struct FetchJob {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     redirect: RedirectMode,
+    /// Read-only permission snapshot cloned from the runtime's `OpState`.
+    /// The worker checks every redirect hop before it sends a request.
+    permissions: Permissions,
+}
+
+/// Resolves `url`'s host and effective port (default ports normalized) into a
+/// [`NetTarget`] and checks it against `permissions`.
+///
+/// Fails closed: a URL without a host or with a host/port the policy type
+/// cannot represent is reported as denied.
+fn check_url(permissions: &Permissions, url: &Url) -> Result<(), PermissionDenied> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| PermissionDenied::new(url.to_string(), DenyReason::DefaultDeny))?;
+    let target = NetTarget::with_scheme(url.scheme(), host, url.port())
+        .map_err(|_| PermissionDenied::new(url.to_string(), DenyReason::DefaultDeny))?;
+    permissions.check_net(&target)
 }
 
 // -------------------------------------------------------------- worker ------
@@ -761,6 +782,10 @@ fn run_fetch(
                 promise_id,
                 CompletionError::abort("The operation was aborted"),
             );
+            return;
+        }
+        Err(FetchFailure::PermissionDenied(denied)) => {
+            let _ = sender.reject(promise_id, CompletionError::permission_denied(denied));
             return;
         }
         Err(FetchFailure::Network(message)) => {
@@ -876,6 +901,10 @@ fn fetch_blocking(
         if handle.is_aborted() {
             return Err(FetchFailure::Aborted);
         }
+        // Every hop (the initial URL and each redirect target) is checked
+        // before a request is sent, so an allowed first hop cannot redirect
+        // into an unauthorized port or host.
+        check_url(&job.permissions, &url).map_err(FetchFailure::PermissionDenied)?;
         let outcome = send_once(agent, &url, &method, &headers, body.as_deref(), handle)?;
         let is_redirect = matches!(outcome.status, 301 | 302 | 303 | 307 | 308);
         let location = if is_redirect {
@@ -911,6 +940,12 @@ fn fetch_blocking(
                         "redirect to unsupported scheme '{}'",
                         next.scheme()
                     )));
+                }
+                if let Err(denied) = check_url(&job.permissions, &next) {
+                    // Drop the unread intermediate response so its connection
+                    // is closed rather than reused, then fail the fetch.
+                    drop(outcome);
+                    return Err(FetchFailure::PermissionDenied(denied));
                 }
                 if origin_of(&url) != origin_of(&next) {
                     headers.retain(|(name, _)| {
@@ -1002,6 +1037,7 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 enum FetchFailure {
     Aborted,
     Network(String),
+    PermissionDenied(PermissionDenied),
 }
 
 impl FetchFailure {

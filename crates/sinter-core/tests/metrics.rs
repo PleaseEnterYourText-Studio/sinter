@@ -35,9 +35,10 @@ impl Extension for MetricsExtension {
 
     fn bootstrap_js(&self) -> &'static str {
         r#"
+        const ops = Deno.core.ops;
         globalThis.metricsApi = {
-            defer: () => Deno.core.ops.op_defer(),
-            echoBytes: (bytes) => Deno.core.ops.op_echo_bytes(bytes),
+            defer: () => ops.op_defer(),
+            echoBytes: (bytes) => ops.op_echo_bytes(bytes),
         };
         "#
     }

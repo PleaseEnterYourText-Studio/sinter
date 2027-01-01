@@ -68,12 +68,13 @@ impl Extension for BytesExtension {
 
     fn bootstrap_js(&self) -> &'static str {
         r#"
+        const ops = Deno.core.ops;
         globalThis.bytesApi = {
-            tag: (value) => Deno.core.ops.op_bytes_tag(value),
-            len: (value) => Deno.core.ops.op_bytes_len(value),
-            echoBytes: (value) => Deno.core.ops.op_echo_bytes(value),
-            fixed: () => Deno.core.ops.op_fixed_bytes(),
-            defer: () => Deno.core.ops.op_defer(),
+            tag: (value) => ops.op_bytes_tag(value),
+            len: (value) => ops.op_bytes_len(value),
+            echoBytes: (value) => ops.op_echo_bytes(value),
+            fixed: () => ops.op_fixed_bytes(),
+            defer: () => ops.op_defer(),
         };
         "#
     }

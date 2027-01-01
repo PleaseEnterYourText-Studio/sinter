@@ -44,13 +44,30 @@ use crate::event_loop::{EventLoop, PollReport};
 use crate::extension::Extension;
 use crate::metrics::{MetricSpan, RuntimeMetrics};
 use crate::ops::{OpDescriptor, OpDispatch, OpError, OpInvocation, OpRegistry, OpResult};
+use crate::permissions::{PERMISSIONS_EXTENSION_KEY, Permissions};
 use crate::state::OpState;
 
-/// Property attributes for host-installed globals (`Deno`, `Deno.core`,
-/// `Deno.core.ops`, individual ops): writable and configurable, not enumerable,
-/// matching how engines install built-ins.
+/// Property attributes for host-installed error properties (`AbortError` /
+/// `PermissionDenied` `name` and `code` overrides): writable and configurable,
+/// not enumerable, matching how engines install built-ins.
 const fn host_property_attributes() -> PropertyAttributes {
     PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE)
+}
+
+/// Property attributes for the temporary bootstrap-only `globalThis.Deno`
+/// binding: non-writable, non-enumerable, configurable so the runtime can
+/// delete the binding again as soon as the extension bootstrap has captured
+/// its ops.
+const fn bootstrap_global_attributes() -> PropertyAttributes {
+    PropertyAttributes::new(Attribute::CONFIGURABLE)
+}
+
+/// Property attributes for the bootstrap-only `Deno.core` / `Deno.core.ops`
+/// links and the native op functions: read-only, non-enumerable and
+/// non-configurable, so trusted bootstrap code can capture them but cannot
+/// mutate the namespace.
+const fn frozen_host_property_attributes() -> PropertyAttributes {
+    PropertyAttributes::new(0)
 }
 
 /// Message used when the runtime itself rejects an aborted pending promise
@@ -58,7 +75,7 @@ const fn host_property_attributes() -> PropertyAttributes {
 const ABORT_DEFAULT_MESSAGE: &str = "The operation was aborted";
 
 /// Options used when creating a [`RuntimeCore`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeOptions {
     /// Optional JIT mode to freeze for this process before the first VM is
     /// created. `None` keeps the engine default (or the ambient `LIBJS_JIT`).
@@ -66,19 +83,41 @@ pub struct RuntimeOptions {
     /// The mode is process-wide because the engine reads `LIBJS_JIT` when a VM
     /// is created; see [`sinter_libjs::jit`].
     pub jit: Option<JitMode>,
+    /// Permission policy snapshot seeded into the runtime's [`OpState`].
+    ///
+    /// Defaults to [`Permissions::deny_all`] (fail-closed). Clone the same
+    /// snapshot into every worker runtime; it is read-only for the runtime's
+    /// lifetime and contains only plain Rust data.
+    pub permissions: Permissions,
+}
+
+impl Default for RuntimeOptions {
+    fn default() -> Self {
+        Self {
+            jit: None,
+            permissions: Permissions::deny_all(),
+        }
+    }
 }
 
 impl RuntimeOptions {
-    /// Default options (ambient JIT configuration).
+    /// Default options (ambient JIT configuration, deny-all permissions).
     #[must_use]
-    pub const fn new() -> Self {
-        Self { jit: None }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Sets the process-wide JIT mode.
     #[must_use]
     pub const fn with_jit(mut self, mode: JitMode) -> Self {
         self.jit = Some(mode);
+        self
+    }
+
+    /// Sets the runtime's permission snapshot.
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: Permissions) -> Self {
+        self.permissions = permissions;
         self
     }
 
@@ -191,7 +230,9 @@ pub struct RuntimeCore {
     /// Root keeping the realm (and therefore global object and intrinsics)
     /// alive between script evaluations.
     realm: CellRoot<Realm>,
-    /// Root for the lazily created `Deno.core.ops` object.
+    /// Root for the temporary `Deno.core.ops` object installed while an
+    /// extension bootstrap script runs. `None` outside registration: the
+    /// global handle is removed once bootstrap finishes.
     ops_object: Option<CellRoot<Object>>,
     /// Shared with native-function captures so JavaScript can call ops.
     op_state: Rc<RefCell<OpState>>,
@@ -235,7 +276,7 @@ impl RuntimeCore {
     /// process mode, when the native endpoint cannot be attached, or when realm
     /// initialization throws.
     pub fn with_options(options: RuntimeOptions) -> Result<Self, SinterError> {
-        options.prepare()?;
+        let options = options.prepare()?;
 
         let (pending, completion_tx, completion_rx) = async_ops::create_channel();
 
@@ -258,11 +299,14 @@ impl RuntimeCore {
             message: "realm initialization completed without installing a realm".to_owned(),
         })?;
 
+        let mut op_state = OpState::new();
+        op_state.set_extension(PERMISSIONS_EXTENSION_KEY, options.permissions);
+
         Ok(Self {
             realm_context,
             realm: CellRoot::new(realm),
             ops_object: None,
-            op_state: Rc::new(RefCell::new(OpState::new())),
+            op_state: Rc::new(RefCell::new(op_state)),
             ops: OpRegistry::new(),
             extension_names: Vec::new(),
             pending,
@@ -277,9 +321,16 @@ impl RuntimeCore {
 
     /// Registers an extension: ops, `on_init`, then `bootstrap_js`.
     ///
-    /// Registration follows the order documented on [`Extension`]. A failing
-    /// `bootstrap_js` aborts setup; callers should treat the runtime as
-    /// uninitialized if registration returns an error.
+    /// Registration follows the order documented on [`Extension`]. While the
+    /// bootstrap script runs, the registered ops are exposed through a
+    /// temporary `globalThis.Deno.core.ops` namespace whose properties are
+    /// read-only and non-configurable; the global handle is removed again
+    /// before this method returns (on success and on failure), so user scripts
+    /// evaluated afterwards cannot reach raw ops through `Deno`. Bootstrap
+    /// scripts are expected to capture the ops they need in closures.
+    ///
+    /// A failing `bootstrap_js` still leaves the op registry changed (gap
+    /// `#6`): callers should treat the runtime as uninitialized and drop it.
     ///
     /// # Errors
     ///
@@ -303,67 +354,92 @@ impl RuntimeCore {
             (first_new < self.ops.len()).then_some(first_new)
         );
 
-        if !indices.is_empty() {
-            self.install_ops_object()?;
-            self.bind_ops(first_new..self.ops.len());
-        }
+        let result = (|| -> Result<(), SinterError> {
+            if !indices.is_empty() {
+                self.install_ops_namespace();
+                self.bind_ops(first_new..self.ops.len());
+            }
 
-        {
-            let mut state = self
-                .op_state
-                .try_borrow_mut()
-                .map_err(|_| SinterError::OpStateBorrowed)?;
-            extension.on_init(&mut state);
-        }
+            {
+                let mut state = self
+                    .op_state
+                    .try_borrow_mut()
+                    .map_err(|_| SinterError::OpStateBorrowed)?;
+                extension.on_init(&mut state);
+            }
 
-        let bootstrap = extension.bootstrap_js();
-        if !bootstrap.is_empty() {
-            let filename = format!("<bootstrap:{}>", extension.name());
-            self.eval_script(&filename, bootstrap)?;
-        }
+            let bootstrap = extension.bootstrap_js();
+            if !bootstrap.is_empty() {
+                let filename = format!("<bootstrap:{}>", extension.name());
+                self.eval_script(&filename, bootstrap)?;
+            }
+            Ok(())
+        })();
+
+        // Always remove the host namespace: no raw-op handle may survive
+        // bootstrap, and a failed registration must not leave one behind.
+        self.remove_ops_namespace();
+        result?;
 
         self.extension_names.push(name);
         Ok(())
     }
 
-    /// Lazily creates `globalThis.Deno.core.ops`.
-    fn install_ops_object(&mut self) -> Result<(), SinterError> {
-        if self.ops_object.is_some() {
-            return Ok(());
-        }
+    /// Installs a temporary `globalThis.Deno.core.ops` namespace containing
+    /// every registered op.
+    ///
+    /// The op functions and the `core`/`ops` links are frozen (non-writable,
+    /// non-configurable); the `Deno` global binding itself is configurable so
+    /// [`Self::remove_ops_namespace`] can delete it once bootstrap finishes.
+    fn install_ops_namespace(&mut self) {
+        let engine = self.vm.vm();
         let realm = self.realm.cell();
-        let ops_root = {
-            let engine = self.vm.vm();
-            let deno = Object::create(engine, realm, Some(realm.object_prototype()));
-            let core = Object::create(engine, realm, Some(realm.object_prototype()));
-            let ops = Object::create(engine, realm, Some(realm.object_prototype()));
-            let attributes = host_property_attributes();
-            core.define_direct_property(
-                engine,
-                &PropertyKey::from_utf8("ops"),
-                Value::from_object(ops),
-                attributes,
-            );
-            deno.define_direct_property(
-                engine,
-                &PropertyKey::from_utf8("core"),
-                Value::from_object(core),
-                attributes,
-            );
-            realm.global_object().define_direct_property(
-                engine,
-                &PropertyKey::from_utf8("Deno"),
-                Value::from_object(deno),
-                attributes,
-            );
-            CellRoot::new(ops)
-        };
+        let deno = Object::create(engine, realm, Some(realm.object_prototype()));
+        let core = Object::create(engine, realm, Some(realm.object_prototype()));
+        let ops = Object::create(engine, realm, Some(realm.object_prototype()));
+        // Root the ops object across the allocations performed below.
+        let ops_root = CellRoot::new(ops);
+        let frozen = frozen_host_property_attributes();
+        core.define_direct_property(
+            engine,
+            &PropertyKey::from_utf8("ops"),
+            Value::from_object(ops_root.cell()),
+            frozen,
+        );
+        deno.define_direct_property(
+            engine,
+            &PropertyKey::from_utf8("core"),
+            Value::from_object(core),
+            frozen,
+        );
+        realm.global_object().define_direct_property(
+            engine,
+            &PropertyKey::from_utf8("Deno"),
+            Value::from_object(deno),
+            bootstrap_global_attributes(),
+        );
         self.ops_object = Some(ops_root);
-        Ok(())
     }
 
-    /// Installs native functions for the ops in `range` under
-    /// `Deno.core.ops`.
+    /// Deletes the temporary `globalThis.Deno` binding and drops the root for
+    /// the bootstrap ops object.
+    fn remove_ops_namespace(&mut self) {
+        if self.ops_object.take().is_none() {
+            return;
+        }
+        let engine = self.vm.vm();
+        let global = self.realm.cell().global_object();
+        let key = PropertyKey::from_utf8("Deno");
+        // Direct storage deletion ignores attribute checks: the binding was
+        // installed by the host and must never outlive bootstrap, even if a
+        // bootstrap script replaced its attributes.
+        if global.storage_has(&key) {
+            global.storage_delete(engine, &key);
+        }
+    }
+
+    /// Installs native functions for the ops in `range` under the temporary
+    /// `Deno.core.ops` object.
     fn bind_ops(&self, range: std::ops::Range<usize>) {
         let engine = self.vm.vm();
         let realm = self.realm.cell();
@@ -397,7 +473,7 @@ impl RuntimeCore {
                 engine,
                 &PropertyKey::from_utf8(descriptor.name),
                 Value::from_object(function),
-                host_property_attributes(),
+                frozen_host_property_attributes(),
             );
         }
     }
@@ -628,18 +704,27 @@ impl RuntimeCore {
     }
 
     fn completion_error_to_value(&self, engine: &Vm, error: CompletionError) -> Value {
-        let is_abort = matches!(error, CompletionError::Abort(_));
-        let (kind, message) = match error {
-            CompletionError::Type(message) => (ErrorKind::TypeError, message),
-            CompletionError::Range(message) => (ErrorKind::RangeError, message),
-            CompletionError::Message(message) => (ErrorKind::Error, message),
-            CompletionError::Abort(message) => (ErrorKind::Error, message),
-        };
-        if is_abort {
-            self.abort_error_value(engine, &message)
-        } else {
-            let realm = self.realm.cell();
-            Value::from_object(kind.create(engine, realm, Utf16String::from_utf8(&message)))
+        let realm = self.realm.cell();
+        match error {
+            CompletionError::Type(message) => {
+                let error =
+                    ErrorKind::TypeError.create(engine, realm, Utf16String::from_utf8(&message));
+                Value::from_object(error)
+            }
+            CompletionError::Range(message) => {
+                let error =
+                    ErrorKind::RangeError.create(engine, realm, Utf16String::from_utf8(&message));
+                Value::from_object(error)
+            }
+            CompletionError::Message(message) => {
+                let error =
+                    ErrorKind::Error.create(engine, realm, Utf16String::from_utf8(&message));
+                Value::from_object(error)
+            }
+            CompletionError::Abort(message) => self.abort_error_value(engine, &message),
+            CompletionError::PermissionDenied(denied) => {
+                crate::ops::permission_denied_value(engine, realm, &denied)
+            }
         }
     }
 

@@ -13,11 +13,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use sinter_cli::{CliError, RunArgs, report_json, run};
+use sinter_core::{NetPermissions, NetRuleSet, Permissions};
 
 // ---------------------------------------------------------------- server ---
 
+#[derive(Clone)]
+enum TestResponse {
+    Ok(&'static str),
+    Redirect(String),
+}
+
 /// Minimal HTTP/1.1 test server: reads one request per connection, counts it,
-/// optionally delays, then writes a `200 OK` body and closes.
+/// optionally delays, then writes a response and closes.
 struct TestServer {
     addr: SocketAddr,
     requests: Arc<AtomicUsize>,
@@ -27,6 +34,14 @@ struct TestServer {
 
 impl TestServer {
     fn start(delay: Duration, body: &'static str) -> Self {
+        Self::start_with(delay, TestResponse::Ok(body))
+    }
+
+    fn start_redirect(location: String) -> Self {
+        Self::start_with(Duration::ZERO, TestResponse::Redirect(location))
+    }
+
+    fn start_with(delay: Duration, response: TestResponse) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("server addr");
@@ -39,7 +54,8 @@ impl TestServer {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let requests = Arc::clone(&thread_requests);
-                        thread::spawn(move || handle_connection(stream, delay, body, requests));
+                        let response = response.clone();
+                        thread::spawn(move || handle_connection(stream, delay, response, requests));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -89,7 +105,7 @@ impl Drop for TestServer {
 fn handle_connection(
     mut stream: TcpStream,
     delay: Duration,
-    body: &'static str,
+    response: TestResponse,
     requests: Arc<AtomicUsize>,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -107,11 +123,16 @@ fn handle_connection(
     if !delay.is_zero() {
         thread::sleep(delay);
     }
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
+    let response = match response {
+        TestResponse::Ok(body) => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+        TestResponse::Redirect(location) => format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    };
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }
@@ -134,7 +155,16 @@ fn args(entry: PathBuf, workers: usize) -> RunArgs {
         cache_dir: None,
         jit: None,
         timeout: None,
+        permissions: Permissions::deny_all(),
     }
+}
+
+fn allow_net(entry: PathBuf, workers: usize, rules: &str) -> RunArgs {
+    let allow = NetRuleSet::parse_list(rules).expect("valid allow rules");
+    let mut run_args = args(entry, workers);
+    run_args.permissions =
+        Permissions::deny_all().with_net(NetPermissions::new(allow, NetRuleSet::empty()));
+    run_args
 }
 
 fn count_files(dir: &Path) -> usize {
@@ -178,7 +208,8 @@ fn run_evaluates_top_level_await_fetch_in_each_worker() {
         ),
     );
 
-    let report = run(&args(dir.path().join("entry.ts"), 3)).expect("run succeeds");
+    let rules = format!("127.0.0.1:{}", server.addr.port());
+    let report = run(&allow_net(dir.path().join("entry.ts"), 3, &rules)).expect("run succeeds");
     assert_eq!(report.workers, 3);
     assert_eq!(report.per_worker.len(), 3);
     let mut indices: Vec<usize> = report.per_worker.iter().map(|w| w.worker).collect();
@@ -219,9 +250,95 @@ fn run_settles_abort_error_from_fetch_in_each_worker() {
         ),
     );
 
-    let report = run(&args(dir.path().join("entry.ts"), 2)).expect("run succeeds");
+    let rules = format!("127.0.0.1:{}", server.addr.port());
+    let report = run(&allow_net(dir.path().join("entry.ts"), 2, &rules)).expect("run succeeds");
     assert_eq!(report.workers, 2);
     assert_eq!(report.per_worker.len(), 2);
+}
+
+#[test]
+fn run_denies_fetch_by_default_with_permission_denied() {
+    let server = TestServer::start(Duration::ZERO, "should-not-arrive");
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "entry.ts",
+        &format!(
+            r#"
+            let caught: unknown = null;
+            try {{
+                await fetch('{}');
+                throw new Error('fetch should have been denied');
+            }} catch (error) {{
+                caught = error;
+            }}
+            if (!caught || (caught as any).name !== 'PermissionDenied') {{
+                throw new Error('expected PermissionDenied, got ' + caught);
+            }}
+            if ((caught as any).code !== 'ERR_PERMISSION_DENIED') {{
+                throw new Error('unexpected code: ' + (caught as any).code);
+            }}
+            if (!String((caught as any).message).includes('Requires net access')) {{
+                throw new Error('unexpected message: ' + (caught as any).message);
+            }}
+            export const denied = true;
+            "#,
+            server.url()
+        ),
+    );
+
+    let report = run(&args(dir.path().join("entry.ts"), 2)).expect("run succeeds");
+    assert_eq!(report.workers, 2);
+    assert_eq!(
+        server.request_count(),
+        0,
+        "denied fetch must not reach the server"
+    );
+}
+
+#[test]
+fn run_allow_net_blocks_redirect_to_unauthorized_port() {
+    let denied = TestServer::start(Duration::ZERO, "should-not-arrive");
+    let allowed = TestServer::start_redirect(denied.url());
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "entry.ts",
+        &format!(
+            r#"
+            let caught: unknown = null;
+            try {{
+                await fetch('{}');
+                throw new Error('redirect should have been denied');
+            }} catch (error) {{
+                caught = error;
+            }}
+            if (!caught || (caught as any).name !== 'PermissionDenied') {{
+                throw new Error('expected PermissionDenied, got ' + caught);
+            }}
+            const expected = 'Requires net access to "127.0.0.1:{}"';
+            if (!String((caught as any).message).includes(expected)) {{
+                throw new Error('unexpected message: ' + (caught as any).message);
+            }}
+            export const blocked = true;
+            "#,
+            allowed.url(),
+            denied.addr.port()
+        ),
+    );
+
+    let rules = format!("127.0.0.1:{}", allowed.addr.port());
+    run(&allow_net(dir.path().join("entry.ts"), 1, &rules)).expect("run succeeds");
+    assert_eq!(
+        allowed.request_count(),
+        1,
+        "authorized first hop should be requested exactly once"
+    );
+    assert_eq!(
+        denied.request_count(),
+        0,
+        "unauthorized redirect target must receive zero requests"
+    );
 }
 
 #[test]
@@ -537,7 +654,11 @@ fn run_times_out_a_hanging_top_level_await() {
             server.url()
         ),
     );
-    let mut timed = args(dir.path().join("entry.ts"), 1);
+    let mut timed = allow_net(
+        dir.path().join("entry.ts"),
+        1,
+        &format!("127.0.0.1:{}", server.addr.port()),
+    );
     timed.timeout = Some(Duration::from_millis(100));
     let started = Instant::now();
     let error = run(&timed).expect_err("hanging fetch must hit the timeout");
