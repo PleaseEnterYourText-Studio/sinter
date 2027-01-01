@@ -395,6 +395,56 @@ fn extension_registration_order_is_irrelevant_for_web_interop() {
 }
 
 #[test]
+fn bootstrap_fails_registration_when_a_listed_module_is_missing() {
+    use sinter_core::{Extension, OpDescriptor, OpError, OpInvocation, OpResult, OpState};
+
+    fn op_test_builtin_specifiers(
+        _: &mut OpState,
+        invocation: &mut OpInvocation<'_>,
+    ) -> Result<OpResult, OpError> {
+        let manifest = serde_json::to_string(NODE_LITE_EXPORT_TABLE)
+            .map_err(|_| OpError::internal("failed to serialize manifest"))?;
+        Ok(OpResult::Sync(invocation.string_value(&manifest)))
+    }
+
+    // Declares the real manifest but registers no module implementations, so
+    // `registry_finalize.js` must reject the extension during registration.
+    struct IncompleteExtension;
+
+    impl Extension for IncompleteExtension {
+        fn name(&self) -> &'static str {
+            "sinter-node-lite-incomplete-test"
+        }
+        fn ops(&self) -> Vec<OpDescriptor> {
+            vec![OpDescriptor::sync(
+                "op_node_builtin_specifiers",
+                op_test_builtin_specifiers,
+            )]
+        }
+        fn bootstrap_js(&self) -> &'static str {
+            concat!(
+                include_str!("../src/registry_bootstrap.js"),
+                include_str!("../src/registry_finalize.js"),
+            )
+        }
+    }
+
+    let mut core = RuntimeCore::new().expect("runtime");
+    let error = core
+        .register_extension(IncompleteExtension)
+        .expect_err("a manifest entry without a runtime module must fail registration");
+    let message = error.to_string();
+    assert!(
+        message.contains("node:path") && message.contains("has no runtime module"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        core.extension_names().is_empty(),
+        "failed extension must not be recorded"
+    );
+}
+
+#[test]
 fn allow_listed_specifiers_round_trip_from_ts_graph_to_runtime() {
     let dir = tempfile::tempdir().expect("tempdir");
     let source = r#"

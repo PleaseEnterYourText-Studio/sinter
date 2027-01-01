@@ -290,6 +290,18 @@
             capture(() => EventEmitter.setMaxListeners(-1)),
             capture(() => EventEmitter.setMaxListeners(2, {})),
         ];
+        const beforeStatic = EventEmitter.defaultMaxListeners;
+        EventEmitter.setMaxListeners(3);
+        out.staticSetMaxListenersNoTargets = [
+            EventEmitter.defaultMaxListeners,
+            new EventEmitter().getMaxListeners(),
+            e.getMaxListeners(),
+        ];
+        EventEmitter.setMaxListeners(beforeStatic);
+        out.staticSetMaxListenersRestored = [
+            EventEmitter.defaultMaxListeners,
+            new EventEmitter().getMaxListeners(),
+        ];
     }
 
     // 10. Listener argument validation.

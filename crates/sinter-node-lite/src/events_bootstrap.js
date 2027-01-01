@@ -390,6 +390,11 @@
         ...eventTargets
     ) {
         checkNumber(n, 'setMaxListeners', 0, undefined);
+        if (eventTargets.length === 0) {
+            // Node documents the no-target form as setting the global default.
+            defaultMaxListeners = n;
+            return;
+        }
         for (const target of eventTargets) {
             if (
                 target === null ||

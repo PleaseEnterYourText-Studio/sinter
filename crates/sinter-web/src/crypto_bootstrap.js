@@ -7,7 +7,9 @@
 //!   bytes) and `crypto.randomUUID()` (RFC 4122 version 4);
 //! * `crypto.subtle.digest` for SHA-1/SHA-256/SHA-384/SHA-512;
 //! * `crypto.subtle.generateKey` / `importKey` / `exportKey` / `sign` /
-//!   `verify` for HMAC with those hashes (raw format);
+//!   `verify` for HMAC with those hashes (raw format); generated keys use
+//!   the hash block size by default or `HmacKeyGenParams.length` when given
+//!   (zero → `DataError`, non-byte-multiple → `NotSupportedError`);
 //! * `crypto.subtle.generateKey` / `importKey` / `exportKey` / `encrypt` /
 //!   `decrypt` for AES-GCM with 128/256-bit keys (raw format);
 //! * `deriveBits`/`deriveKey`/`wrapKey`/`unwrapKey` exist but reject with
@@ -29,7 +31,9 @@
 //!
 //! Documented boundaries: raw key format only (no JWK/PKCS#8/SPKI), AES-GCM
 //! requires a 12-byte IV and a 128-bit tag, AES-192 is rejected with
-//! `NotSupportedError`, and no signature/derivation algorithms beyond HMAC.
+//! `NotSupportedError`, generated HMAC keys are capped by the 64 KiB
+//! per-call random budget (`op_crypto_random`), and no signature/derivation
+//! algorithms beyond HMAC.
 
 (() => {
     'use strict';
@@ -152,20 +156,31 @@
         'SHA-512': { name: 'SHA-512', blockBits: 1024 },
     };
 
+    // WebIDL string conversion for algorithm identifiers. Symbols throw a
+    // TypeError; every other primitive (including null/undefined/numbers)
+    // stringifies and then fails algorithm normalization with
+    // `NotSupportedError`, matching browsers and Node.
+    function algorithmNameToString(value, where) {
+        if (typeof value === 'symbol') {
+            throw new TypeError(
+                `${where} is a Symbol and cannot be converted to a string`,
+            );
+        }
+        return String(value);
+    }
+
     function readAlgorithmName(value, context) {
         if (typeof value === 'string') {
             return value;
         }
-        if (!isObjectLike(value)) {
-            throw new TypeError(
-                `${context}: algorithm must be a string or an Algorithm dictionary`,
-            );
+        if (isObjectLike(value)) {
+            const name = value.name;
+            if (name === undefined) {
+                throw new TypeError(`${context}: algorithm name is required`);
+            }
+            return algorithmNameToString(name, `${context} algorithm.name`);
         }
-        const name = value.name;
-        if (typeof name !== 'string') {
-            throw new TypeError(`${context}: algorithm.name must be a string`);
-        }
-        return name;
+        return algorithmNameToString(value, `${context} algorithm`);
     }
 
     function normalizeHashName(hash) {
@@ -217,6 +232,43 @@
                 'NotSupportedError',
                 'AES-192 keys are not supported (use 128 or 256 bits)',
             );
+        }
+        return length;
+    }
+
+    // `HmacKeyGenParams.length` is a WebIDL `[EnforceRange] unsigned long`
+    // that defaults to the hash block size when absent. Zero bits is a
+    // DataError and a non-byte-aligned length is a NotSupportedError, matching
+    // Node 22; larger-than-block keys are allowed (key bytes are capped by
+    // the crypto op's 64 KiB random budget).
+    function readHmacLength(algorithm, hash, context) {
+        const source = isObjectLike(algorithm) ? algorithm : null;
+        const raw = source === null ? undefined : source.length;
+        if (raw === undefined) {
+            return HASHES[hash].blockBits;
+        }
+        if (typeof raw === 'symbol' || typeof raw === 'bigint') {
+            throw new TypeError(
+                `${context}: algorithm.length must be converted to a number`,
+            );
+        }
+        const number = Number(raw);
+        if (!Number.isFinite(number)) {
+            throw new TypeError(
+                `${context}: algorithm.length must be a finite number`,
+            );
+        }
+        if (number < 0 || number > 0xffffffff) {
+            throw new TypeError(
+                `${context}: algorithm.length is outside the range 0 to 4294967295`,
+            );
+        }
+        const length = Math.trunc(number);
+        if (length === 0) {
+            throw domError('DataError', 'Zero-length key is not supported');
+        }
+        if (length % 8 !== 0) {
+            throw domError('NotSupportedError', 'Unsupported algorithm.length');
         }
         return length;
     }
@@ -445,16 +497,20 @@
                 const isExtractable = Boolean(extractable);
                 if (algorithmName === 'HMAC') {
                     const hash = readRequiredHash(algorithm);
+                    const length = readHmacLength(
+                        algorithm,
+                        hash,
+                        'generateKey',
+                    );
                     const usages = readKeyUsages(
                         keyUsages,
                         HMAC_USAGES,
                         'an HMAC key',
                         'Usages cannot be empty when creating a key.',
                     );
-                    const blockBits = HASHES[hash].blockBits;
-                    const bytes = ops.op_crypto_random(blockBits / 8);
+                    const bytes = ops.op_crypto_random(length / 8);
                     return createSecretKey(
-                        { name: 'HMAC', hash: { name: hash }, length: blockBits },
+                        { name: 'HMAC', hash: { name: hash }, length },
                         isExtractable,
                         usages,
                         bytes,
@@ -690,16 +746,38 @@
     // ---------------------------------------------------------------------
 
     const INTEGER_TYPED_ARRAYS = {
-        '[object Int8Array]': true,
-        '[object Uint8Array]': true,
-        '[object Uint8ClampedArray]': true,
-        '[object Int16Array]': true,
-        '[object Uint16Array]': true,
-        '[object Int32Array]': true,
-        '[object Uint32Array]': true,
-        '[object BigInt64Array]': true,
-        '[object BigUint64Array]': true,
+        Int8Array: true,
+        Uint8Array: true,
+        Uint8ClampedArray: true,
+        Int16Array: true,
+        Uint16Array: true,
+        Int32Array: true,
+        Uint32Array: true,
+        BigInt64Array: true,
+        BigUint64Array: true,
     };
+
+    // `%TypedArray%.prototype[@@toStringTag]` reads the internal
+    // `[[TypedArrayName]]` slot, so it cannot be spoofed with an own
+    // `Symbol.toStringTag` property the way `Object.prototype.toString` can.
+    // Non-typed-arrays (DataView, plain objects) yield `undefined`.
+    const typedArrayTag = Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(Uint8Array.prototype),
+        Symbol.toStringTag,
+    ).get;
+
+    function isIntegerTypedArray(value) {
+        if (!ArrayBuffer.isView(value)) {
+            return false;
+        }
+        let tag;
+        try {
+            tag = typedArrayTag.call(value);
+        } catch {
+            return false;
+        }
+        return INTEGER_TYPED_ARRAYS[tag] === true;
+    }
 
     const HEX = '0123456789abcdef';
 
@@ -722,11 +800,7 @@
             if (arguments.length < 1) {
                 throw new TypeError('getRandomValues requires an argument');
             }
-            if (
-                !ArrayBuffer.isView(array) ||
-                INTEGER_TYPED_ARRAYS[Object.prototype.toString.call(array)] !==
-                    true
-            ) {
+            if (!isIntegerTypedArray(array)) {
                 throw domError(
                     'TypeMismatchError',
                     'The data argument must be an integer-type TypedArray',
