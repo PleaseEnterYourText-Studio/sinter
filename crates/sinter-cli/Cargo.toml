@@ -1,0 +1,22 @@
+[package]
+name = "sinter-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Host binary `sinter`: single-entry ESM runner with per-core worker runtimes."
+
+[[bin]]
+name = "sinter"
+path = "src/main.rs"
+
+[dependencies]
+sinter-core = { path = "../sinter-core" }
+sinter-ts = { path = "../sinter-ts" }
+sinter-web = { path = "../sinter-web" }
+sinter-node-lite = { path = "../sinter-node-lite" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

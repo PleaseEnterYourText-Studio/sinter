@@ -383,7 +383,10 @@ fn deliver_immediate(sender: &CompletionSender, promise_id: u32, value: Completi
     // keeps the original available for the full-queue fallback below.
     match sender.try_fulfill(promise_id, value.clone()) {
         Ok(()) | Err(CompletionSendError::Closed) => {}
-        Err(CompletionSendError::Full) => {
+        // `try_fulfill` is non-blocking, so it reports `Full` (never
+        // `OwnerThread`, which is only produced by the blocking entry points
+        // on the owning thread); both mean "queue full, retry off-thread".
+        Err(CompletionSendError::Full | CompletionSendError::OwnerThread) => {
             // The bounded completion queue is full. Hand the completion to a
             // short-lived helper thread so the owning thread never blocks on
             // its own channel; the promise settles as soon as the queue

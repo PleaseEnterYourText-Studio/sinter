@@ -43,7 +43,10 @@
 //! blocking [`CompletionSender::fulfill`]/[`CompletionSender::reject`] to apply
 //! backpressure, while code running on the owning thread (including op
 //! dispatch) must use the non-blocking `try_fulfill`/`try_reject` and treat
-//! [`CompletionSendError::Full`] as a retry-later signal. Pending promises
+//! [`CompletionSendError::Full`] as a retry-later signal. As a safety net,
+//! `fulfill`/`reject` called on the owning thread never block: they fall back
+//! to a non-blocking send and report [`CompletionSendError::OwnerThread`] when
+//! the queue is full. Pending promises
 //! created with
 //! [`OpInvocation::create_cancellable_pending_promise`](ops::OpInvocation::create_cancellable_pending_promise)
 //! can be aborted; the next [`RuntimeCore::poll_event_loop`] rejects them with

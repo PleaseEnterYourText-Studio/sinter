@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sinter_core::{
-    AbortHandle, CompletionError, CompletionValue, Extension, JitMode, OpDescriptor, OpError,
-    OpInvocation, OpResult, OpState, RuntimeCore, RuntimeOptions, SinterError, Value,
+    AbortHandle, CompletionError, CompletionSendError, CompletionValue, Extension, JitMode,
+    OpDescriptor, OpError, OpInvocation, OpResult, OpState, RuntimeCore, RuntimeOptions,
+    SinterError, Value,
 };
 
 fn op_add(_: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<OpResult, OpError> {
@@ -970,4 +971,67 @@ fn resources_are_dropped_exactly_once_on_close_and_runtime_drop() {
     assert_eq!(drops(), 1);
     drop(core);
     assert_eq!(drops(), 3);
+}
+
+#[test]
+fn completion_sender_guard_returns_owner_thread_on_the_runtime_thread() {
+    let core = RuntimeCore::new().expect("runtime");
+    let sender = core.completion_sender();
+    assert!(sender.is_owner_thread());
+
+    // The completion channel is bounded at 1024.
+    for id in 1..=1024u32 {
+        sender
+            .try_fulfill(id, CompletionValue::Undefined)
+            .expect("fits");
+    }
+
+    // Blocking entry points called from the owning thread must return
+    // immediately with OwnerThread instead of deadlocking the runtime.
+    let started = std::time::Instant::now();
+    let error = sender
+        .fulfill(0, CompletionValue::Undefined)
+        .expect_err("full queue on the owning thread");
+    assert_eq!(error, CompletionSendError::OwnerThread);
+    assert!(error.is_owner_thread());
+    assert_eq!(
+        sender.reject(0, CompletionError::message("full")),
+        Err(CompletionSendError::OwnerThread)
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "owner-thread send must not block"
+    );
+    assert_eq!(sender.queued_count(), 1024);
+
+    // A worker thread with the same sender clone blocks until the owner
+    // drains a slot; here the test drains via polling the queue length only
+    // after the runtime is dropped, which closes the channel and unblocks
+    // the worker with Closed.
+    let worker_sender = sender.clone();
+    let worker = std::thread::spawn(move || {
+        assert!(!worker_sender.is_owner_thread());
+        worker_sender.fulfill(0, CompletionValue::Undefined)
+    });
+    drop(sender);
+    drop(core);
+    assert_eq!(
+        worker.join().expect("worker"),
+        Err(CompletionSendError::Closed)
+    );
+}
+
+#[test]
+fn completion_sender_reports_closed_after_runtime_drop() {
+    let core = RuntimeCore::new().expect("runtime");
+    let sender = core.completion_sender();
+    drop(core);
+    assert_eq!(
+        sender.fulfill(1, CompletionValue::Undefined),
+        Err(CompletionSendError::Closed)
+    );
+    assert_eq!(
+        sender.reject(1, CompletionError::message("gone")),
+        Err(CompletionSendError::Closed)
+    );
 }

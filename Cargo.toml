@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/sinter-libjs", "crates/sinter-core", "crates/sinter-ts", "crates/sinter-web", "crates/sinter-node-lite"]
-default-members = ["crates/sinter-libjs", "crates/sinter-core", "crates/sinter-ts", "crates/sinter-web", "crates/sinter-node-lite"]
+members = ["crates/sinter-libjs", "crates/sinter-core", "crates/sinter-ts", "crates/sinter-web", "crates/sinter-node-lite", "crates/sinter-cli"]
+default-members = ["crates/sinter-libjs", "crates/sinter-core", "crates/sinter-ts", "crates/sinter-web", "crates/sinter-node-lite", "crates/sinter-cli"]
 
 [workspace.package]
 version = "0.1.0"

@@ -13,6 +13,12 @@
 //!   runtime growing without bound) and are therefore only safe off the
 //!   owning thread; `try_fulfill`/`try_reject` never block and return
 //!   [`CompletionSendError::Full`] instead;
+//! * the sender records the owning thread at creation. `fulfill`/`reject`
+//!   called on that thread never block: they fall back to the non-blocking
+//!   path and report [`CompletionSendError::OwnerThread`] when the queue is
+//!   full (the owning thread must return to `poll_event_loop` to drain, so
+//!   blocking there would deadlock). Off the owning thread they still block
+//!   for backpressure;
 //! * messages are drained by
 //!   [`RuntimeCore::poll_event_loop`](crate::RuntimeCore::poll_event_loop) on
 //!   the owning thread, which settles the promise and drains microtasks.
@@ -25,6 +31,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::thread::ThreadId;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use sinter_libjs::api::{CellRoot, Gc, Promise, Value};
@@ -118,9 +125,13 @@ pub(crate) struct OpCompletion {
 
 /// Failure while sending a completion.
 ///
-/// `Full` is the backpressure signal: the queue has reached its capacity and
-/// the sender should retry later (or slow down). `Closed` means the runtime
-/// was dropped and no completion will ever be read again.
+/// `Full` is the backpressure signal from the non-blocking senders
+/// (`try_fulfill`/`try_reject`): the queue has reached its capacity and the
+/// caller should retry later (or slow down). `OwnerThread` is the same signal
+/// from the blocking `fulfill`/`reject` entry points when they are called on
+/// the owning thread: those entry points never block on their own thread, so
+/// the caller must return to `poll_event_loop` before retrying. `Closed`
+/// means the runtime was dropped and no completion will ever be read again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CompletionSendError {
     /// The runtime has been dropped; its receiver is gone.
@@ -129,13 +140,26 @@ pub enum CompletionSendError {
     /// The bounded queue is full; retry after the owning thread polled.
     #[error("runtime completion channel is full")]
     Full,
+    /// `fulfill`/`reject` was called on the owning thread while the bounded
+    /// queue was full; it refused to block (that would deadlock the runtime)
+    /// and the caller must poll the event loop before retrying.
+    #[error("runtime completion channel is full and the caller is the owning thread")]
+    OwnerThread,
 }
 
 impl CompletionSendError {
-    /// Whether the failure was a full queue (as opposed to a closed channel).
+    /// Whether the failure was a full queue (as opposed to a closed channel
+    /// or the owning-thread guard).
     #[must_use]
     pub const fn is_full(&self) -> bool {
         matches!(self, Self::Full)
+    }
+
+    /// Whether the send was refused because the caller is the owning thread
+    /// and blocking would deadlock the runtime.
+    #[must_use]
+    pub const fn is_owner_thread(&self) -> bool {
+        matches!(self, Self::OwnerThread)
     }
 
     /// Whether the channel is closed for good (the runtime was dropped).
@@ -147,60 +171,74 @@ impl CompletionSendError {
 
 /// `Send + Clone` handle used by async ops (or worker threads) to settle a
 /// pending promise.
+///
+/// The handle remembers the thread that created it (the runtime's owning
+/// thread). See [`Self::is_owner_thread`] and [`Self::fulfill`].
 #[derive(Clone, Debug)]
 pub struct CompletionSender {
     tx: Sender<OpCompletion>,
+    /// Thread that created the runtime; `fulfill`/`reject` fall back to a
+    /// non-blocking send when called from here.
+    owner: ThreadId,
 }
 
 impl CompletionSender {
     pub(crate) fn new(tx: Sender<OpCompletion>) -> Self {
-        Self { tx }
+        Self {
+            tx,
+            owner: std::thread::current().id(),
+        }
+    }
+
+    /// Whether the caller is the runtime's owning thread.
+    ///
+    /// The owning thread must never block on the completion channel: the
+    /// only consumer is its own `poll_event_loop`. On that thread
+    /// [`Self::fulfill`] and [`Self::reject`] degrade to non-blocking sends
+    /// and report [`CompletionSendError::OwnerThread`] when the queue is
+    /// full; worker threads keep blocking for backpressure.
+    #[must_use]
+    pub fn is_owner_thread(&self) -> bool {
+        std::thread::current().id() == self.owner
     }
 
     /// Resolves `promise_id` with `value`.
     ///
-    /// Blocks while the bounded queue is full (backpressure), so this is only
-    /// safe off the owning thread; on the owning thread use
-    /// [`Self::try_fulfill`]. The promise settles during the next
-    /// `poll_event_loop`.
+    /// Off the owning thread this blocks while the bounded queue is full
+    /// (backpressure). When called on the owning thread it never blocks: it
+    /// tries a non-blocking send and returns [`CompletionSendError::OwnerThread`]
+    /// when the queue is full, so the runtime cannot deadlock waiting for
+    /// itself to poll. The promise settles during the next `poll_event_loop`.
     ///
     /// # Errors
     ///
     /// Fails with [`CompletionSendError::Closed`] when the runtime has been
-    /// dropped and its receiver is gone.
+    /// dropped and its receiver is gone, or with
+    /// [`CompletionSendError::OwnerThread`] when called on the owning thread
+    /// with a full queue.
     pub fn fulfill(
         &self,
         promise_id: u32,
         value: CompletionValue,
     ) -> Result<(), CompletionSendError> {
-        self.tx
-            .send(OpCompletion {
-                promise_id,
-                result: Ok(value),
-            })
-            .map_err(|_| CompletionSendError::Closed)
+        self.send(promise_id, Ok(value))
     }
 
     /// Rejects `promise_id` with `error`.
     ///
-    /// Blocking like [`Self::fulfill`]; prefer [`Self::try_reject`] on the
-    /// owning thread.
+    /// Blocking off the owning thread like [`Self::fulfill`]; on the owning
+    /// thread it never blocks and reports
+    /// [`CompletionSendError::OwnerThread`] when the queue is full.
     ///
     /// # Errors
     ///
-    /// Fails with [`CompletionSendError::Closed`] when the runtime has been
-    /// dropped.
+    /// Same as [`Self::fulfill`].
     pub fn reject(
         &self,
         promise_id: u32,
         error: CompletionError,
     ) -> Result<(), CompletionSendError> {
-        self.tx
-            .send(OpCompletion {
-                promise_id,
-                result: Err(error),
-            })
-            .map_err(|_| CompletionSendError::Closed)
+        self.send(promise_id, Err(error))
     }
 
     /// Non-blocking variant of [`Self::fulfill`].
@@ -241,6 +279,25 @@ impl CompletionSender {
             Err(TrySendError::Full(_)) => Err(CompletionSendError::Full),
             Err(TrySendError::Disconnected(_)) => Err(CompletionSendError::Closed),
         }
+    }
+
+    /// Blocking send for worker threads; non-blocking fallback on the owning
+    /// thread, where blocking would deadlock the runtime.
+    fn send(
+        &self,
+        promise_id: u32,
+        result: Result<CompletionValue, CompletionError>,
+    ) -> Result<(), CompletionSendError> {
+        if self.is_owner_thread() {
+            return match self.tx.try_send(OpCompletion { promise_id, result }) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(_)) => Err(CompletionSendError::OwnerThread),
+                Err(TrySendError::Disconnected(_)) => Err(CompletionSendError::Closed),
+            };
+        }
+        self.tx
+            .send(OpCompletion { promise_id, result })
+            .map_err(|_| CompletionSendError::Closed)
     }
 
     /// Number of completions queued and not yet drained.
@@ -452,5 +509,100 @@ mod tests {
             Err(CompletionError::Abort("cancelled".to_owned()))
         );
         assert!(try_recv(&rx).is_none());
+    }
+
+    #[test]
+    fn owner_thread_guard_refuses_to_block_on_a_full_queue() {
+        let (_pending, sender, rx) = create_channel();
+        assert!(sender.is_owner_thread(), "created on this thread");
+
+        for id in 1..=(COMPLETION_CHANNEL_CAPACITY as u32) {
+            sender
+                .try_fulfill(id, CompletionValue::Int(id as i32))
+                .expect("fits");
+        }
+
+        // The blocking entry points return immediately with OwnerThread
+        // instead of hanging on the queue that only this thread can drain.
+        let error = sender
+            .fulfill(0, CompletionValue::Undefined)
+            .expect_err("owner thread must not block");
+        assert_eq!(error, CompletionSendError::OwnerThread);
+        assert!(error.is_owner_thread());
+        assert!(!error.is_full());
+        assert!(!error.is_closed());
+
+        assert_eq!(
+            sender.reject(0, CompletionError::message("full")),
+            Err(CompletionSendError::OwnerThread)
+        );
+        assert_eq!(sender.queued_count(), COMPLETION_CHANNEL_CAPACITY);
+
+        // Draining one slot makes room again, and the owner-thread path
+        // succeeds without blocking.
+        assert!(try_recv(&rx).is_some());
+        assert_eq!(sender.fulfill(0, CompletionValue::Undefined), Ok(()));
+        assert_eq!(sender.queued_count(), COMPLETION_CHANNEL_CAPACITY);
+    }
+
+    #[test]
+    fn worker_threads_block_for_backpressure_while_owner_never_does() {
+        let (_pending, sender, rx) = create_channel();
+        for id in 1..=(COMPLETION_CHANNEL_CAPACITY as u32) {
+            sender
+                .try_fulfill(id, CompletionValue::Int(id as i32))
+                .expect("fits");
+        }
+
+        let worker_sender = sender.clone();
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let worker = std::thread::spawn(move || {
+            assert!(!worker_sender.is_owner_thread());
+            worker_sender
+                .fulfill(424_242, CompletionValue::String("late".to_owned()))
+                .expect("worker send succeeds once space exists");
+            done_tx.send(()).expect("signal done");
+        });
+
+        // The worker is blocked on the full queue: it must not finish yet.
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "worker send must apply backpressure instead of dropping the message"
+        );
+
+        // Free one slot on the owning thread; the blocked send completes.
+        let first = try_recv(&rx).expect("drain one slot");
+        assert_eq!(first.promise_id, 1);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker unblocks after a slot frees");
+        worker.join().expect("worker thread");
+
+        // The late message is queued at the tail with its payload intact.
+        let mut last = None;
+        while let Some(completion) = try_recv(&rx) {
+            last = Some(completion);
+        }
+        let last = last.expect("worker message present");
+        assert_eq!(last.promise_id, 424_242);
+        assert_eq!(last.result, Ok(CompletionValue::String("late".to_owned())));
+    }
+
+    #[test]
+    fn owner_thread_flag_is_false_on_other_threads_and_try_send_still_works() {
+        let (_pending, sender, _rx) = create_channel();
+        let worker_sender = sender.clone();
+        std::thread::spawn(move || {
+            assert!(!worker_sender.is_owner_thread());
+            assert_eq!(
+                worker_sender.try_fulfill(1, CompletionValue::Bool(true)),
+                Ok(())
+            );
+        })
+        .join()
+        .expect("worker thread");
+        assert_eq!(sender.queued_count(), 1);
     }
 }
