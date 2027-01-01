@@ -38,5 +38,6 @@
 #![warn(missing_docs)]
 
 mod abort;
+mod url;
 
 pub use abort::{LAST_DEFERRED_PROMISE_ID, WebExtension};

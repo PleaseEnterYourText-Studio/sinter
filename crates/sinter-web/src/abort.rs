@@ -33,9 +33,14 @@ use sinter_core::{
 /// table. It always holds the *last* deferred id only.
 pub const LAST_DEFERRED_PROMISE_ID: &str = "web.last_deferred_promise_id";
 
-/// Bootstrap script installing `AbortController`, `AbortSignal` and the
-/// `web` namespace (see `abort_bootstrap.js`).
-const BOOTSTRAP: &str = include_str!("abort_bootstrap.js");
+/// Bootstrap scripts, concatenated at compile time. Order matters: the
+/// abort bootstrap installs the `web` namespace that the headers bootstrap
+/// extends, and `URL`/`Headers` must exist before any later fetch bootstrap.
+const BOOTSTRAP: &str = concat!(
+    include_str!("abort_bootstrap.js"),
+    include_str!("url_bootstrap.js"),
+    include_str!("headers_bootstrap.js"),
+);
 
 fn op_new_abort_controller(
     state: &mut OpState,
@@ -100,12 +105,14 @@ impl Extension for WebExtension {
     }
 
     fn ops(&self) -> Vec<OpDescriptor> {
-        vec![
+        let mut ops = vec![
             OpDescriptor::sync("op_new_abort_controller", op_new_abort_controller),
             OpDescriptor::sync("op_abort_signal", op_abort_signal),
             OpDescriptor::sync("op_signal_is_aborted", op_signal_is_aborted),
             OpDescriptor::asynchronous("op_defer_with_signal", op_defer_with_signal),
-        ]
+        ];
+        ops.extend(crate::url::descriptors());
+        ops
     }
 
     fn bootstrap_js(&self) -> &'static str {

@@ -666,10 +666,7 @@ fn completion_value_to_value(engine: &Vm, value: CompletionValue) -> Value {
         CompletionValue::Bool(false) => Value::FALSE,
         CompletionValue::Int(value) => Value::from_i32(value),
         CompletionValue::Float(value) => Value::from_f64(value),
-        CompletionValue::String(value) => Value::from_string(PrimitiveString::create(
-            engine,
-            Utf16String::from_utf8(&value),
-        )),
+        CompletionValue::String(value) => crate::ops::js_string_value(engine, &value),
     }
 }
 

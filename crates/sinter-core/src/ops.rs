@@ -23,7 +23,10 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use sinter_libjs::api::{ErrorKind, Promise, Throw, ThrowCompletionOr, Utf16View, Value, Vm};
+use sinter_libjs::ak::Utf16String;
+use sinter_libjs::api::{
+    ErrorKind, PrimitiveString, Promise, Throw, ThrowCompletionOr, Utf16View, Value, Vm,
+};
 
 use crate::abort::AbortHandle;
 use crate::async_ops::{CompletionSender, PendingPromises};
@@ -170,6 +173,13 @@ impl OpDescriptor {
     }
 }
 
+/// Allocates an engine string rooted in the current call frame. Shared by
+/// [`OpInvocation::string_value`] and the runtime's completion settlement so
+/// there is exactly one place where UTF-8 crosses into UTF-16 values.
+pub(crate) fn js_string_value(vm: &Vm, text: &str) -> Value {
+    Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(text)))
+}
+
 /// Typed view over the arguments of one op call.
 ///
 /// Conversions that run user code (`ToString`, `ToNumber`) can throw; they
@@ -305,6 +315,17 @@ impl<'a> OpInvocation<'a> {
     #[must_use]
     pub fn vm(&self) -> &'a Vm {
         self.vm
+    }
+
+    /// Allocates a JavaScript string [`Value`] for `text` on the running VM.
+    ///
+    /// Ops returning text (URL getters, header values, ...) use this instead
+    /// of reaching into engine types: the VM is only valid for the duration
+    /// of the op call, so hand the result straight back as
+    /// [`OpResult::Sync`] and never store it.
+    #[must_use]
+    pub fn string_value(&self, text: &str) -> Value {
+        js_string_value(self.vm, text)
     }
 
     /// Number of arguments actually passed by JavaScript.

@@ -2018,6 +2018,7 @@ name = "sinter-web"
 version = "0.1.0"
 dependencies = [
  "sinter-core",
+ "url",
 ]
 
 [[package]]
