@@ -28,9 +28,9 @@ use std::rc::{Rc, Weak};
 use sinter_libjs::LibJsVm;
 use sinter_libjs::ak::{Utf16FlyString, Utf16String};
 use sinter_libjs::api::{
-    Attribute, CellRoot, ErrorKind, NativeFunction, Object, OwnedExecutionContext, PrimitiveString,
-    PropertyAttributes, PropertyKey, Realm, Script, ThrowCompletionOr, Trace, Utf16View, Value,
-    Visitor, Vm,
+    Attribute, CellRoot, ErrorKind, Gc, NativeFunction, Object, OwnedExecutionContext,
+    PrimitiveString, PropertyAttributes, PropertyKey, Realm, Script, ThrowCompletionOr, Trace,
+    Uint8Array, Utf16View, Value, Visitor, Vm,
 };
 use sinter_libjs::jit::{self, JitMode};
 
@@ -522,10 +522,10 @@ impl RuntimeCore {
         let engine = self.vm.vm();
         let promise = root.cell();
         match result {
-            Ok(value) => {
-                let value = completion_value_to_value(engine, value);
-                promise.resolve(engine, value);
-            }
+            Ok(value) => match completion_value_to_value(engine, self.realm.cell(), value) {
+                Ok(value) => promise.resolve(engine, value),
+                Err(throw) => promise.reject(engine, throw.value()),
+            },
             Err(error) => {
                 let reason = self.completion_error_to_value(engine, error);
                 promise.reject(engine, reason);
@@ -658,8 +658,16 @@ impl RuntimeCore {
 
 /// Converts a plain completion value into a JavaScript value on the owning
 /// thread.
-fn completion_value_to_value(engine: &Vm, value: CompletionValue) -> Value {
-    match value {
+///
+/// `Bytes` allocates a `Uint8Array` copy in `realm`; allocation failures are
+/// reported as a throw (which the caller turns into a promise rejection)
+/// instead of panicking.
+fn completion_value_to_value(
+    engine: &Vm,
+    realm: Gc<Realm>,
+    value: CompletionValue,
+) -> ThrowCompletionOr<Value> {
+    Ok(match value {
         CompletionValue::Undefined => Value::UNDEFINED,
         CompletionValue::Null => Value::NULL,
         CompletionValue::Bool(true) => Value::TRUE,
@@ -667,7 +675,12 @@ fn completion_value_to_value(engine: &Vm, value: CompletionValue) -> Value {
         CompletionValue::Int(value) => Value::from_i32(value),
         CompletionValue::Float(value) => Value::from_f64(value),
         CompletionValue::String(value) => crate::ops::js_string_value(engine, &value),
-    }
+        CompletionValue::Bytes(bytes) => {
+            let view = Uint8Array::create(engine, realm, bytes.len())?;
+            view.viewed_array_buffer().overwrite(0, &bytes);
+            Value::from_object(view.upcast::<Object>())
+        }
+    })
 }
 
 impl std::fmt::Debug for RuntimeCore {

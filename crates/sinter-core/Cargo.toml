@@ -9,3 +9,4 @@ license.workspace = true
 sinter-libjs = { path = "../sinter-libjs" }
 thiserror.workspace = true
 crossbeam-channel.workspace = true
+bytes.workspace = true

@@ -32,9 +32,10 @@
 //! Week-1 foundation (script evaluation, exceptions, sync ops, extensions,
 //! timers) and Week-2 core (async ops over a bounded completion channel with
 //! backpressure, `AbortHandle` cancellation of pending promises, rid-leak
-//! assertions) are implemented and tested. The typed `bytes`/`deno_core`-style
-//! fast path and a JS-visible `AbortController` are tracked in
-//! `docs/status.md`.
+//! assertions) are implemented and tested. `CompletionValue::Bytes` delivers
+//! binary payloads from async ops as `Uint8Array` copies on the owning thread;
+//! the synchronous `Uint8Array`/`ArrayBuffer` op fast path is still tracked in
+//! `docs/status.md` as gap #3.
 //!
 //! # Backpressure and cancellation contract
 //!

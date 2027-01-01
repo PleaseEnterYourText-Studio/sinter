@@ -369,6 +369,94 @@ fn async_ops_settle_through_poll_event_loop() {
 }
 
 #[test]
+fn async_ops_deliver_bytes_as_independent_uint8_arrays() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(DemoExtension).expect("register");
+
+    core.eval_script(
+        "defer-bytes.js",
+        "globalThis.bytesOut = null; demo.defer().then(v => { globalThis.bytesOut = v; });",
+    )
+    .expect("eval");
+    let promise_id = core
+        .with_op_state(|state| state.extension::<u32>("last_promise_id").copied())
+        .expect("op state")
+        .expect("op_defer stored its id");
+
+    // The payload includes NUL and non-UTF-8 bytes, and the sender runs on a
+    // worker thread (CompletionValue::Bytes must be Send).
+    let payload = bytes::Bytes::from_static(&[0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff]);
+    let worker_payload = payload.clone();
+    let sender = core.completion_sender();
+    std::thread::spawn(move || {
+        sender
+            .fulfill(promise_id, CompletionValue::Bytes(worker_payload))
+            .expect("send bytes completion");
+    })
+    .join()
+    .expect("worker thread");
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 1);
+    assert_eq!(core.pending_promise_count(), 0);
+
+    core.eval_script(
+        "read-bytes.js",
+        r#"
+            globalThis.bytesSummary = [
+                bytesOut instanceof Uint8Array,
+                bytesOut.buffer instanceof ArrayBuffer,
+                bytesOut.byteOffset,
+                bytesOut.byteLength,
+                Array.from(bytesOut).join(","),
+                Object.prototype.toString.call(bytesOut),
+            ].join("|");
+            "#,
+    )
+    .expect("eval summary");
+    let summary = core
+        .eval_script("bytes-summary.js", "bytesSummary")
+        .expect("eval");
+    assert_eq!(
+        core.value_to_string(summary).expect("to string"),
+        "true|true|0|6|0,1,127,128,254,255|[object Uint8Array]"
+    );
+
+    // JS owns a copy: mutating the view leaves the worker-side Bytes shared
+    // allocation unchanged.
+    core.eval_script("mutate-bytes.js", "bytesOut[0] = 99; bytesOut[1] = 42;")
+        .expect("mutate");
+    assert_eq!(&payload[..], &[0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff]);
+
+    // Empty payload resolves to a zero-length Uint8Array, not undefined.
+    core.eval_script(
+        "defer-empty-bytes.js",
+        "globalThis.emptyBytes = null; demo.defer().then(v => { globalThis.emptyBytes = v; });",
+    )
+    .expect("eval");
+    let promise_id = core
+        .with_op_state(|state| state.extension::<u32>("last_promise_id").copied())
+        .expect("op state")
+        .expect("id");
+    core.completion_sender()
+        .try_fulfill(promise_id, CompletionValue::Bytes(bytes::Bytes::new()))
+        .expect("send empty bytes");
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 1);
+    core.eval_script(
+        "empty-bytes-summary.js",
+        "globalThis.emptyBytesSummary = [emptyBytes instanceof Uint8Array, emptyBytes.byteLength, emptyBytes.buffer instanceof ArrayBuffer].join('|');",
+    )
+    .expect("eval");
+    let empty_summary = core
+        .eval_script("empty-bytes-read.js", "emptyBytesSummary")
+        .expect("eval");
+    assert_eq!(
+        core.value_to_string(empty_summary).expect("to string"),
+        "true|0|true"
+    );
+}
+
+#[test]
 fn dropping_runtime_releases_pending_promises_and_closes_sender() {
     let mut core = RuntimeCore::new().expect("runtime");
     core.register_extension(DemoExtension).expect("register");

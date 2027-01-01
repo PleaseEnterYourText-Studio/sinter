@@ -44,7 +44,11 @@ const COMPLETION_CHANNEL_CAPACITY: usize = 1024;
 ///
 /// The enum deliberately excludes object references and symbols: those are GC
 /// handles that must stay on the owning thread. Extensions that need richer
-/// payloads define ops to decode `String`/`Vec<u8>` on the owning thread.
+/// payloads define ops to decode `String`/`Bytes` on the owning thread.
+///
+/// `Bytes` is the binary payload variant: it was added after the initial
+/// string/number set, which is a breaking change for external exhaustive
+/// `match`es on this public enum (the workspace version is still pre-1.0).
 #[derive(Clone, Debug, PartialEq)]
 pub enum CompletionValue {
     /// JavaScript `undefined`.
@@ -59,6 +63,14 @@ pub enum CompletionValue {
     Float(f64),
     /// JavaScript string.
     String(String),
+    /// JavaScript `Uint8Array` over a copy of these bytes.
+    ///
+    /// When the completion is drained on the owning thread the payload is
+    /// copied into a fresh `ArrayBuffer` behind a `Uint8Array` view, so the
+    /// JS value owns its memory independently and the worker's buffer can be
+    /// reused or dropped immediately. `Bytes` itself is cheap to clone and
+    /// slice while it is in flight on the completion channel.
+    Bytes(bytes::Bytes),
 }
 
 /// Error delivered to a rejected promise by an async op.
