@@ -12,3 +12,6 @@
 
 # Development hand-off notes (kept out of version control)
 /docs/
+
+# Local design document (kept out of version control)
+/libjs-rust-host-design.md
