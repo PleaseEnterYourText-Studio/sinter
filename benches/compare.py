@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Week 6 four-way benchmark driver for sinter.
+"""Week 6 benchmark driver for sinter (debug + release profiles).
 
 Runs the SAME pure-ESM workload (``benches/workload/route_handler.mjs``) on:
 
-* ``sinter run --workers 1 --jit off --metrics``
-* ``sinter run --workers 1 --jit on  --metrics``
+* ``sinter run --workers 1 --jit off --metrics`` (debug and release binaries)
+* ``sinter run --workers 1 --jit on  --metrics`` (debug and release binaries)
 * Node.js 22 (``node``)
 * Bun (reported as ``N/A (not installed)`` when missing)
+
+Both the ``debug`` and ``release`` sinter binaries are measured by default
+(``--profiles debug,release``) so debug-build host overhead is visible rather
+than silently inflating the host cost.
 
 No third-party Python packages and no Rust benchmark framework are used:
 everything is the standard library plus the existing ``sinter --metrics``
@@ -30,14 +34,22 @@ nearest-rank method over ``samples`` values for cold start and over
 ``samples * iterations`` values for request latency.
 
 Usage:
-    python3 benches/compare.py
+    python3 benches/compare.py                       # debug + release sinter
+    python3 benches/compare.py --profiles release    # release sinter only
     python3 benches/compare.py --samples 12 --iterations 50 --warmup 2
     python3 benches/compare.py --json-out benches/results/latest.json
 
 Environment:
-    SINTER_BIN                 override the sinter binary path
-    CARGO_TARGET_DIR           used for the default binary path
+    SINTER_DEBUG_BIN           override the debug sinter binary path
+    SINTER_RELEASE_BIN         override the release sinter binary path
+    SINTER_BIN                 legacy single-profile override (only valid when
+                               exactly one --profiles entry is selected)
+    CARGO_TARGET_DIR           used for the default binary paths
+                               (``<target>/<profile>/sinter``)
     SINTER_BENCH_TIMEOUT_SEC   per-process timeout (default 60 s)
+
+Results use schema ``sinter-bench-v2`` (per-runtime ``profile`` / ``jit`` /
+``binary`` metadata).
 """
 
 from __future__ import annotations
@@ -203,28 +215,31 @@ def summarize(values: list[float], unit: str = "ms") -> dict:
     }
 
 
-def locate_sinter() -> Path:
-    override = os.environ.get("SINTER_BIN")
+PROFILES = ("debug", "release")
+
+
+def locate_sinter(profile: str, *, allow_legacy_override: bool = True) -> Path:
+    env_key = "SINTER_RELEASE_BIN" if profile == "release" else "SINTER_DEBUG_BIN"
+    override = os.environ.get(env_key)
+    if override is None and allow_legacy_override:
+        override = os.environ.get("SINTER_BIN")
     if override:
         path = Path(override)
         if not path.is_file():
-            raise WorkloadError(f"SINTER_BIN is not a file: {path}")
+            raise WorkloadError(f"configured {profile} sinter binary is not a file: {path}")
         return path
     target_dir = os.environ.get("CARGO_TARGET_DIR")
-    if target_dir:
-        path = Path(target_dir) / "debug" / "sinter"
-    else:
-        path = ROOT / "target" / "debug" / "sinter"
+    base = Path(target_dir) if target_dir else ROOT / "target"
+    path = base / profile / "sinter"
     if path.is_file():
         return path
-    print(f"==> building sinter-cli (no binary at {path})", flush=True)
-    subprocess.run(
-        ["cargo", "build", "--locked", "-p", "sinter-cli", "--bin", "sinter"],
-        cwd=ROOT,
-        check=True,
-    )
+    print(f"==> building sinter-cli ({profile}; no binary at {path})", flush=True)
+    command = ["cargo", "build", "--locked", "-p", "sinter-cli", "--bin", "sinter"]
+    if profile == "release":
+        command.append("--release")
+    subprocess.run(command, cwd=ROOT, check=True)
     if not path.is_file():
-        raise WorkloadError(f"sinter binary still missing at {path}")
+        raise WorkloadError(f"{profile} sinter binary still missing at {path}")
     return path
 
 
@@ -536,6 +551,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="per-process timeout in seconds (default 60)",
     )
     parser.add_argument(
+        "--profiles",
+        default="debug,release",
+        help="comma-separated sinter build profiles to measure (default debug,release)",
+    )
+    parser.add_argument(
         "--json-out",
         default=str(DEFAULT_JSON_OUT),
         help="raw JSON report path (default benches/results/latest.json)",
@@ -545,6 +565,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--samples/--iterations/--workers must be >= 1 and --warmup >= 0")
     if args.timeout <= 0:
         parser.error("--timeout must be > 0")
+    profiles = [item.strip() for item in args.profiles.split(",") if item.strip()]
+    if not profiles or len(set(profiles)) != len(profiles):
+        parser.error("--profiles must be a non-empty comma-separated list without duplicates")
+    unknown = [item for item in profiles if item not in PROFILES]
+    if unknown:
+        parser.error(f"unknown --profiles entries {unknown}; expected subset of {list(PROFILES)}")
+    if len(profiles) > 1 and os.environ.get("SINTER_BIN"):
+        parser.error(
+            "SINTER_BIN only applies to a single --profiles entry; "
+            "use SINTER_DEBUG_BIN / SINTER_RELEASE_BIN for multiple profiles"
+        )
+    args.profile_list = profiles
     return args
 
 
@@ -560,7 +592,7 @@ def main(argv: list[str]) -> int:
     report_url = base_url + "/report"
 
     result: dict = {
-        "schema": "sinter-bench-v1",
+        "schema": "sinter-bench-v2",
         "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "host": {
             "platform": platform.platform(),
@@ -590,44 +622,60 @@ def main(argv: list[str]) -> int:
     }
 
     try:
-        sinter_bin = locate_sinter()
+        single_profile = len(args.profile_list) == 1
+        profile_bins = {
+            profile: locate_sinter(profile, allow_legacy_override=single_profile)
+            for profile in args.profile_list
+        }
         node_bin = shutil.which("node")
         node_version = tool_version([node_bin, "--version"]) if node_bin else None
         bun_bin = shutil.which("bun")
         bun_version = tool_version([bun_bin, "--version"]) if bun_bin else None
-        result["host"]["sinter_bin"] = str(sinter_bin)
+        result["host"]["sinter"] = {
+            profile: str(binary) for profile, binary in profile_bins.items()
+        }
+        result["host"]["profiles"] = args.profile_list
         result["host"]["node"] = node_version
         result["host"]["bun"] = bun_version
 
         with tempfile.TemporaryDirectory(prefix="sinter-bench-") as tmp:
             workdir = Path(tmp)
 
-            for jit_mode in ("off", "on"):
-                label = f"sinter-jit-{jit_mode}"
-                print(f"==> {label}: {args.samples} samples x {args.iterations} iterations", flush=True)
-                entry = write_entry(
-                    workdir, label, io_url, report_url, label, args.iterations
-                )
-                command = [
-                    str(sinter_bin),
-                    "run",
-                    "--workers",
-                    str(args.workers),
-                    "--jit",
-                    jit_mode,
-                    "--metrics",
-                    str(entry),
-                ]
-                result["runtimes"][label] = collect_runtime(
-                    label=label,
-                    command=command,
-                    state=state,
-                    samples=args.samples,
-                    iterations=args.iterations,
-                    warmup=args.warmup,
-                    timeout_sec=args.timeout,
-                    is_sinter=True,
-                )
+            for profile in args.profile_list:
+                sinter_bin = profile_bins[profile]
+                for jit_mode in ("off", "on"):
+                    label = f"sinter-{profile}-jit-{jit_mode}"
+                    print(
+                        f"==> {label}: {args.samples} samples x {args.iterations} iterations",
+                        flush=True,
+                    )
+                    entry = write_entry(
+                        workdir, label, io_url, report_url, label, args.iterations
+                    )
+                    command = [
+                        str(sinter_bin),
+                        "run",
+                        "--workers",
+                        str(args.workers),
+                        "--jit",
+                        jit_mode,
+                        "--metrics",
+                        str(entry),
+                    ]
+                    entry_result = collect_runtime(
+                        label=label,
+                        command=command,
+                        state=state,
+                        samples=args.samples,
+                        iterations=args.iterations,
+                        warmup=args.warmup,
+                        timeout_sec=args.timeout,
+                        is_sinter=True,
+                    )
+                    entry_result["profile"] = profile
+                    entry_result["jit"] = jit_mode
+                    entry_result["binary"] = str(sinter_bin)
+                    result["runtimes"][label] = entry_result
 
             if node_bin and node_version:
                 label = f"node-{node_version.lstrip('v')}"
