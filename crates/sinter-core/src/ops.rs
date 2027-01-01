@@ -35,6 +35,26 @@ use crate::async_ops::{CompletionSender, PendingPromises};
 use crate::error::SinterError;
 use crate::state::OpState;
 
+/// Maximum byte length accepted by [`OpInvocation::arg_bytes`].
+///
+/// A synchronous op call copies the `Uint8Array` bytes into host memory on the
+/// owning thread, so without a bound a single JS call could force an unbounded
+/// allocation. The limit is 64 MiB — deliberately aligned with the largest
+/// binary body the workspace already accepts (`sinter-web`'s `fetch` response
+/// body cap of 64 MiB) so no existing legitimate payload is rejected:
+///
+/// * `fetch` request bodies reach the host as Latin-1 wire strings, not
+///   through `arg_bytes`;
+/// * `fetch` response bodies travel the other direction as
+///   [`crate::CompletionValue::Bytes`];
+/// * `crypto.subtle`'s 64 KiB limit is a bootstrap-side budget for a
+///   different path and is intentionally not copied here.
+///
+/// Views longer than the limit are rejected with a `RangeError`
+/// ([`OpError::Range`]) named after the op and parameter, before any host
+/// allocation happens.
+pub const MAX_SYNC_OP_BYTES: usize = 64 * 1024 * 1024;
+
 /// Error returned by an op dispatch function or an argument conversion.
 ///
 /// At the JS boundary these map to standard JavaScript errors:
@@ -398,13 +418,23 @@ impl<'a> OpInvocation<'a> {
 
     /// Copies the bytes of a `Uint8Array` argument into a new `Vec<u8>`.
     ///
-    /// `undefined` (or a missing argument) returns `None`. Any other value
-    /// that is not a `Uint8Array` is a `TypeError` — callers that accept a
-    /// wider `BufferSource` (`ArrayBuffer`, other typed arrays, `DataView`)
-    /// should normalize the value in JavaScript first. The bytes are read on
-    /// the owning thread and copied, so the result is independent of later JS
-    /// mutations or buffer detaches. Out-of-bounds and detached views yield
-    /// an empty vector, matching `TypedArray` byte-length semantics.
+    /// `undefined` (or a missing argument) returns `None`; an empty or
+    /// out-of-bounds `Uint8Array` returns `Some(Vec::new())`, so `None` and an
+    /// empty payload stay distinguishable. Any other value that is not a
+    /// `Uint8Array` — including `ArrayBuffer`, `DataView`, other typed arrays
+    /// and array-likes — is a `TypeError`: callers that accept a wider
+    /// `BufferSource` should normalize the value in JavaScript first (the same
+    /// split `sinter-web` uses for WebIDL-style buffer sources). The bytes are
+    /// read on the owning thread and copied, so the result is independent of
+    /// later JS mutations or buffer detaches. Out-of-bounds and detached views
+    /// yield an empty vector, matching `TypedArray` byte-length semantics.
+    ///
+    /// # Limits
+    ///
+    /// The view's byte length must not exceed [`MAX_SYNC_OP_BYTES`] (64 MiB);
+    /// larger views fail with a `RangeError` ([`OpError::Range`]) before any
+    /// allocation, keeping a synchronous op call from forcing an unbounded
+    /// host copy.
     pub fn arg_bytes(&self, index: usize) -> Result<Option<Vec<u8>>, OpError> {
         let value = self.arg(index);
         if value.is_undefined() {
@@ -425,6 +455,12 @@ impl<'a> OpInvocation<'a> {
         let view: &TypedArrayBase = &array;
         let witness = make_typed_array_with_buffer_witness_record(view, ArrayBufferOrder::SeqCst);
         let length = typed_array_byte_length(&witness);
+        if length > MAX_SYNC_OP_BYTES {
+            return Err(OpError::range_error(format!(
+                "{}: parameter {index} is {length} bytes, exceeding the {MAX_SYNC_OP_BYTES} byte limit for synchronous op byte arguments",
+                self.name
+            )));
+        }
         let mut bytes = vec![0u8; length];
         if length > 0 {
             view.viewed_array_buffer()

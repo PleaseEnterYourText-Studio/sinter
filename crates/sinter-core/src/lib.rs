@@ -71,7 +71,9 @@ pub use error::SinterError;
 pub use event_loop::{EventLoop, PollReport};
 pub use extension::Extension;
 pub use module::{BuiltinModules, HostModule, HostModuleGraph};
-pub use ops::{OpDescriptor, OpDispatch, OpError, OpInvocation, OpRegistry, OpResult};
+pub use ops::{
+    MAX_SYNC_OP_BYTES, OpDescriptor, OpDispatch, OpError, OpInvocation, OpRegistry, OpResult,
+};
 pub use runtime::{RuntimeCore, RuntimeOptions};
 pub use state::OpState;
 
