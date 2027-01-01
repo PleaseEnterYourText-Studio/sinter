@@ -1,0 +1,1083 @@
+//! Week-4 Step 2c acceptance tests: global `fetch()` over the ureq transport.
+//!
+//! Each test drives a local `TcpListener` test server that records the
+//! requests it receives and replies with raw HTTP bytes, so the assertions
+//! cover what actually crosses the wire (method, headers, body, redirect
+//! hops) as well as the JS-visible `Response`.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use sinter_core::{RuntimeCore, Value};
+use sinter_web::WebExtension;
+
+fn runtime() -> RuntimeCore {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(WebExtension).expect("register web");
+    core
+}
+
+fn eval(core: &mut RuntimeCore, source: &str) -> Value {
+    core.eval_script("fetch_test.js", source).expect("eval")
+}
+
+fn eval_string(core: &mut RuntimeCore, source: &str) -> String {
+    let value = eval(core, source);
+    core.value_to_string(value).expect("to string")
+}
+
+/// Polls the event loop until the JS condition evaluates to `true`.
+fn poll_until(core: &mut RuntimeCore, condition: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let _ = core.poll_event_loop();
+        let value = eval_string(core, condition);
+        if value == "true" {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for `{condition}` (value={value}, error={})",
+            eval_string(core, "globalThis.error || ''"),
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// --------------------------------------------------------- test server -----
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl RecordedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A request handler: reads a request and returns raw HTTP response bytes.
+type Handler = dyn Fn(&RecordedRequest) -> Vec<u8> + Send + Sync;
+
+struct TestServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+}
+
+impl TestServer {
+    fn start(handler: impl Fn(&RecordedRequest) -> Vec<u8> + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("server addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let handler: Arc<Handler> = Arc::new(handler);
+        let stop_thread = stop.clone();
+        let requests_thread = requests.clone();
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let connection_handler = handler.clone();
+                        let connection_requests = requests_thread.clone();
+                        thread::spawn(move || {
+                            if let Some(request) = read_request(&mut stream) {
+                                connection_requests
+                                    .lock()
+                                    .expect("requests lock")
+                                    .push(request.clone());
+                                let response = connection_handler(&request);
+                                if !response.is_empty() {
+                                    let _ = stream.write_all(&response);
+                                    let _ = stream.flush();
+                                }
+                            }
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        TestServer {
+            addr,
+            stop,
+            handle: Some(handle),
+            requests,
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{}", self.addr, path)
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+
+    /// Waits until the server has recorded at least `count` requests.
+    fn wait_for_requests(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.requests().len() < count {
+            assert!(Instant::now() < deadline, "server saw fewer requests");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(index) = find_bytes(&buf, b"\r\n\r\n") {
+            break index;
+        }
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split(' ');
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+    }
+    let content_length = headers
+        .iter()
+        .find(|(key, _)| key == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    Some(RecordedRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+/// A complete `Connection: close` response with `content-length`.
+fn response(status: u16, reason: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (name, value) in headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str(&format!(
+        "content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    ));
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn redirect(status: u16, location: &str) -> Vec<u8> {
+    let mut out = format!("HTTP/1.1 {status} Redirect\r\nlocation: {location}\r\n");
+    out.push_str("content-length: 0\r\nconnection: close\r\n\r\n");
+    out.into_bytes()
+}
+
+// ------------------------------------------------------------- tests ------
+
+#[test]
+fn fetch_get_reads_content_length_response_and_immutable_headers() {
+    let server = TestServer::start(|request| match request.target.as_str() {
+        "/hello" => response(
+            200,
+            "OK",
+            &[("content-type", "text/plain"), ("x-custom", "one")],
+            b"hello",
+        ),
+        _ => response(404, "Not Found", &[], b""),
+    });
+    let url = server.url("/hello");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{url}').then(
+                (r) => {{
+                    out.status = r.status;
+                    out.ok = r.ok;
+                    out.statusText = r.statusText;
+                    out.url = r.url;
+                    out.redirected = r.redirected;
+                    out.type = r.type;
+                    out.contentType = r.headers.get('content-type');
+                    out.bodyUsedBefore = r.bodyUsed;
+                    try {{
+                        r.headers.set('x-custom', 'two');
+                        out.immutable = 'no-throw';
+                    }} catch (error) {{
+                        out.immutable = error.name;
+                    }}
+                    return r.text().then((text) => {{
+                        out.text = text;
+                        out.bodyUsedAfter = r.bodyUsed;
+                        out.done = true;
+                    }});
+                }},
+                (error) => {{
+                    out.error = error.name + ':' + error.message;
+                    out.done = true;
+                }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    let out = eval_string(&mut core, "JSON.stringify(out)");
+    assert!(out.contains(r#""status":200"#), "out={out}");
+    assert!(out.contains(r#""ok":true"#), "out={out}");
+    assert!(out.contains(r#""statusText":"OK""#), "out={out}");
+    assert!(out.contains(&format!(r#""url":"{url}""#)), "out={out}");
+    assert!(out.contains(r#""redirected":false"#), "out={out}");
+    assert!(out.contains(r#""type":"basic""#), "out={out}");
+    assert!(out.contains(r#""contentType":"text/plain""#), "out={out}");
+    assert!(out.contains(r#""bodyUsedBefore":false"#), "out={out}");
+    assert!(out.contains(r#""immutable":"TypeError""#), "out={out}");
+    assert!(out.contains(r#""text":"hello""#), "out={out}");
+    assert!(out.contains(r#""bodyUsedAfter":true"#), "out={out}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/hello");
+}
+
+#[test]
+fn fetch_post_sends_method_headers_and_body() {
+    let server = TestServer::start(|request| {
+        let x_test = request.header("x-test").unwrap_or("");
+        let content_type = request.header("content-type").unwrap_or("");
+        let body = String::from_utf8_lossy(&request.body);
+        let json = format!(
+            "{{\"method\":\"{}\",\"target\":\"{}\",\"xTest\":\"{}\",\"contentType\":\"{}\",\"body\":\"{}\"}}",
+            request.method, request.target, x_test, content_type, body
+        );
+        response(
+            200,
+            "OK",
+            &[("content-type", "application/json")],
+            json.as_bytes(),
+        )
+    });
+    let url = server.url("/echo");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.result = '';
+            fetch('{url}', {{
+                method: 'post',
+                headers: {{ 'X-Test': 'abc' }},
+                body: 'payload',
+            }}).then(
+                (r) => r.json().then((v) => {{ globalThis.result = v; globalThis.done = true; }}),
+                (error) => {{ globalThis.error = error.name + ':' + error.message; globalThis.done = true; }},
+            );
+            "#
+        ),
+    );
+    poll_until(
+        &mut core,
+        "globalThis.done === true",
+        Duration::from_secs(5),
+    );
+    let json = eval_string(&mut core, "JSON.stringify(result)");
+    assert!(json.contains(r#""method":"POST""#), "json={json}");
+    assert!(json.contains(r#""target":"/echo""#), "json={json}");
+    assert!(json.contains(r#""xTest":"abc""#), "json={json}");
+    assert!(
+        json.contains(r#""contentType":"text/plain;charset=UTF-8""#),
+        "json={json}"
+    );
+    assert!(json.contains(r#""body":"payload""#), "json={json}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].body, b"payload");
+    assert_eq!(requests[0].header("x-test"), Some("abc"));
+}
+
+#[test]
+fn fetch_sends_byte_bodies_and_utf8_strings() {
+    let server = TestServer::start(|request| match request.target.as_str() {
+        "/echo" => response(200, "OK", &[], &request.body),
+        _ => response(404, "Not Found", &[], b""),
+    });
+    let url = server.url("/echo");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.results = {{}};
+            globalThis.binary = new Uint8Array([0, 1, 255, 128, 65]);
+            fetch('{url}', {{ method: 'POST', body: globalThis.binary }}).then(
+                (r) => r.bytes().then((b) => {{ results.binary = [...b].join(','); }}),
+                (error) => {{ results.binaryError = error.message; }},
+            );
+            fetch('{url}', {{ method: 'POST', body: '你好' }}).then(
+                (r) => r.text().then((t) => {{ results.utf8 = t; }}),
+                (error) => {{ results.utf8Error = error.message; }},
+            );
+            fetch('{url}', {{
+                method: 'POST',
+                body: new Uint8Array([116, 121, 112, 101, 100]),
+            }}).then(
+                (r) => r.text().then((t) => {{ results.typed = t; }}),
+                (error) => {{ results.typedError = error.message; }},
+            );
+            "#
+        ),
+    );
+    poll_until(
+        &mut core,
+        "results.binary !== undefined && results.utf8 !== undefined && results.typed !== undefined",
+        Duration::from_secs(5),
+    );
+    assert_eq!(eval_string(&mut core, "results.binary"), "0,1,255,128,65");
+    assert_eq!(eval_string(&mut core, "results.utf8"), "你好");
+    assert_eq!(eval_string(&mut core, "results.typed"), "typed");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let bodies: Vec<&[u8]> = requests.iter().map(|r| r.body.as_slice()).collect();
+    assert!(bodies.contains(&[0u8, 1, 255, 128, 65].as_slice()));
+    assert!(bodies.contains(&"你好".as_bytes()));
+    assert!(bodies.contains(&b"typed".as_slice()));
+}
+
+#[test]
+fn fetch_reads_chunked_and_close_delimited_bodies() {
+    let server = TestServer::start(|request| match request.target.as_str() {
+        "/chunked" => {
+            let mut out =
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n".to_vec();
+            out.extend_from_slice(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+            out
+        }
+        "/eof" => b"HTTP/1.0 200 OK\r\ncontent-type: text/plain\r\n\r\nclose-delimited".to_vec(),
+        _ => response(404, "Not Found", &[], b""),
+    });
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.result = {{}};
+            fetch('{}').then(
+                (r) => r.text().then((t) => {{ result.chunked = t; }}),
+                (e) => {{ result.chunkedError = e.message; }},
+            );
+            fetch('{}').then(
+                (r) => r.text().then((t) => {{ result.eof = t; }}),
+                (e) => {{ result.eofError = e.message; }},
+            );
+            "#,
+            server.url("/chunked"),
+            server.url("/eof")
+        ),
+    );
+    poll_until(
+        &mut core,
+        "result.chunked !== undefined && result.eof !== undefined",
+        Duration::from_secs(5),
+    );
+    assert_eq!(eval_string(&mut core, "result.chunked"), "hello world");
+    assert_eq!(eval_string(&mut core, "result.eof"), "close-delimited");
+}
+
+#[test]
+fn fetch_decodes_gzip_responses_and_drops_content_encoding() {
+    // gzip("hello gzip") with mtime 0, generated once and pinned here.
+    const GZIP_BODY: [u8; 30] = [
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xcb, 0x48, 0xcd, 0xc9, 0xc9,
+        0x57, 0x48, 0xaf, 0xca, 0x2c, 0x00, 0x00, 0x19, 0x6a, 0xd2, 0xdf, 0x0a, 0x00, 0x00, 0x00,
+    ];
+    let server = TestServer::start(move |_| {
+        response(
+            200,
+            "OK",
+            &[("content-encoding", "gzip"), ("content-type", "text/plain")],
+            &GZIP_BODY,
+        )
+    });
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            fetch('{}').then(
+                (r) => r.text().then((text) => {{
+                    globalThis.text = text;
+                    globalThis.encoding = r.headers.get('content-encoding') === null ? 'absent' : 'present';
+                    globalThis.length = r.headers.get('content-length') === null ? 'absent' : 'present';
+                    globalThis.done = true;
+                }}),
+                (error) => {{ globalThis.error = error.name + ':' + error.message; globalThis.done = true; }},
+            );
+            "#,
+            server.url("/gzip")
+        ),
+    );
+    poll_until(
+        &mut core,
+        "globalThis.done === true",
+        Duration::from_secs(5),
+    );
+    assert_eq!(eval_string(&mut core, "globalThis.text"), "hello gzip");
+    assert_eq!(eval_string(&mut core, "globalThis.encoding"), "absent");
+    assert_eq!(eval_string(&mut core, "globalThis.length"), "absent");
+}
+
+#[test]
+fn fetch_follows_redirects_with_fetch_method_rules() {
+    let server = TestServer::start(|request| match request.target.as_str() {
+        "/r302-post" => redirect(302, "/echo"),
+        "/r303-put" => redirect(303, "/echo"),
+        "/r307-put" => redirect(307, "/echo"),
+        "/r308-post" => redirect(308, "/echo"),
+        "/echo" => {
+            let body = String::from_utf8_lossy(&request.body);
+            let json = format!(
+                "{{\"method\":\"{}\",\"body\":\"{}\",\"contentType\":\"{}\"}}",
+                request.method,
+                body,
+                request.header("content-type").unwrap_or("")
+            );
+            response(
+                200,
+                "OK",
+                &[("content-type", "application/json")],
+                json.as_bytes(),
+            )
+        }
+        _ => response(404, "Not Found", &[], b""),
+    });
+    let base = server.base();
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            globalThis.TOTAL = 4;
+            globalThis.count = 0;
+            function track(name, promise) {{
+                promise.then(
+                    (r) => r.json().then((v) => {{
+                        v.url = r.url;
+                        v.redirected = r.redirected;
+                        v.status = r.status;
+                        out[name] = v;
+                        count += 1;
+                    }}),
+                    (error) => {{
+                        out[name] = {{ error: error.name + ':' + error.message }};
+                        count += 1;
+                    }},
+                );
+            }}
+            track('post302', fetch('{base}/r302-post', {{ method: 'POST', body: 'abc', headers: {{ 'content-type': 'text/x-custom' }} }}));
+            track('put303', fetch('{base}/r303-put', {{ method: 'PUT', body: 'abc', headers: {{ 'content-type': 'text/x-custom' }} }}));
+            track('put307', fetch('{base}/r307-put', {{ method: 'PUT', body: 'abc', headers: {{ 'content-type': 'text/x-custom' }} }}));
+            track('post308', fetch('{base}/r308-post', {{ method: 'POST', body: 'abc', headers: {{ 'content-type': 'text/x-custom' }} }}));
+            "#,
+            base = base
+        ),
+    );
+    poll_until(&mut core, "count === TOTAL", Duration::from_secs(5));
+    let post302 = eval_string(&mut core, "JSON.stringify(out.post302)");
+    assert!(post302.contains(r#""method":"GET""#), "post302={post302}");
+    assert!(post302.contains(r#""body":"""#), "post302={post302}");
+    assert!(post302.contains(r#""contentType":"""#), "post302={post302}");
+    assert!(
+        post302.contains(&format!(r#""url":"{base}/echo""#)),
+        "post302={post302}"
+    );
+    assert!(
+        post302.contains(r#""redirected":true"#),
+        "post302={post302}"
+    );
+    assert!(post302.contains(r#""status":200"#), "post302={post302}");
+
+    let put303 = eval_string(&mut core, "JSON.stringify(out.put303)");
+    assert!(put303.contains(r#""method":"GET""#), "put303={put303}");
+    assert!(put303.contains(r#""body":"""#), "put303={put303}");
+
+    let put307 = eval_string(&mut core, "JSON.stringify(out.put307)");
+    assert!(put307.contains(r#""method":"PUT""#), "put307={put307}");
+    assert!(put307.contains(r#""body":"abc""#), "put307={put307}");
+    assert!(
+        put307.contains(r#""contentType":"text/x-custom""#),
+        "put307={put307}"
+    );
+
+    let post308 = eval_string(&mut core, "JSON.stringify(out.post308)");
+    assert!(post308.contains(r#""method":"POST""#), "post308={post308}");
+    assert!(post308.contains(r#""body":"abc""#), "post308={post308}");
+
+    // The server saw the expected hops, including the rewritten GET without a
+    // body or content-type and the replayed PUT with its original body.
+    let requests = server.requests();
+    let echo_requests: Vec<&RecordedRequest> =
+        requests.iter().filter(|r| r.target == "/echo").collect();
+    assert_eq!(echo_requests.len(), 4);
+    let get = echo_requests
+        .iter()
+        .find(|r| r.method == "GET")
+        .expect("rewritten GET hop");
+    assert!(get.body.is_empty());
+    assert_eq!(get.header("content-type"), None);
+    let puts: Vec<&&RecordedRequest> = echo_requests.iter().filter(|r| r.method == "PUT").collect();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].body, b"abc");
+    assert_eq!(puts[0].header("content-type"), Some("text/x-custom"));
+    let posts: Vec<&&RecordedRequest> = echo_requests
+        .iter()
+        .filter(|r| r.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].body, b"abc");
+}
+
+#[test]
+fn fetch_redirect_error_manual_and_loop_limit() {
+    let server = TestServer::start(|request| match request.target.as_str() {
+        "/redir" => redirect(302, "/final"),
+        "/final" => response(200, "OK", &[], b"final"),
+        _ => redirect(302, "/loop"),
+    });
+    let redir = server.url("/redir");
+    let loop_url = server.url("/loop");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{redir}', {{ redirect: 'error' }}).then(
+                () => {{ out.error = 'resolved'; }},
+                (error) => {{ out.error = error.name + ':' + error.message; }},
+            );
+            fetch('{redir}', {{ redirect: 'manual' }}).then(
+                (r) => {{
+                    out.manual = r.status + '|' + r.headers.get('location') + '|' + r.redirected + '|' + r.url;
+                }},
+                (error) => {{ out.manual = 'err:' + error.name + ':' + error.message; }},
+            );
+            fetch('{loop_url}').then(
+                (r) => {{ out.loop = 'resolved:' + r.status; }},
+                (error) => {{ out.loop = error.name + ':' + error.message; }},
+            );
+            "#,
+            redir = redir,
+            loop_url = loop_url
+        ),
+    );
+    poll_until(
+        &mut core,
+        "out.error !== undefined && out.manual !== undefined && out.loop !== undefined",
+        Duration::from_secs(10),
+    );
+    let error = eval_string(&mut core, "out.error");
+    assert!(
+        error.starts_with("TypeError:fetch failed: unexpected redirect"),
+        "error={error}"
+    );
+    let manual = eval_string(&mut core, "out.manual");
+    assert_eq!(manual, format!("302|/final|false|{redir}"));
+    let loop_result = eval_string(&mut core, "out.loop");
+    assert!(
+        loop_result.starts_with("TypeError:fetch failed: too many redirects"),
+        "loop={loop_result}"
+    );
+    let loop_hops = server
+        .requests()
+        .iter()
+        .filter(|r| r.target == "/loop")
+        .count();
+    assert_eq!(loop_hops, MAX_TEST_REDIRECT_HOPS);
+}
+
+/// The fetch side allows 20 redirects, so the 21st redirect response is the
+/// error and exactly 21 requests reach the looping server (the initial one
+/// plus 20 followed hops that each answered 302).
+const MAX_TEST_REDIRECT_HOPS: usize = 21;
+
+#[test]
+fn fetch_cross_origin_redirect_strips_authorization() {
+    let target = TestServer::start(|_| response(200, "OK", &[], b"target"));
+    let target_url = target.url("/target");
+    let origin = TestServer::start(move |request| match request.target.as_str() {
+        "/same" => redirect(302, "/target"),
+        "/cross" => redirect(302, &target_url),
+        "/target" => response(200, "OK", &[], b"same-target"),
+        _ => response(404, "Not Found", &[], b""),
+    });
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{same}', {{ headers: {{ Authorization: 'Bearer same', 'X-Api-Key': 'k' }} }}).then(
+                (r) => r.text().then((t) => {{ out.same = t; }}),
+                (e) => {{ out.same = 'err:' + e.message; }},
+            );
+            fetch('{cross}', {{ headers: {{ Authorization: 'Bearer cross', 'X-Api-Key': 'k' }} }}).then(
+                (r) => r.text().then((t) => {{ out.cross = t; }}),
+                (e) => {{ out.cross = 'err:' + e.message; }},
+            );
+            "#,
+            same = origin.url("/same"),
+            cross = origin.url("/cross")
+        ),
+    );
+    poll_until(
+        &mut core,
+        "out.same !== undefined && out.cross !== undefined",
+        Duration::from_secs(5),
+    );
+    assert_eq!(eval_string(&mut core, "out.same"), "same-target");
+    assert_eq!(eval_string(&mut core, "out.cross"), "target");
+
+    let same_target = origin
+        .requests()
+        .into_iter()
+        .find(|r| r.target == "/target")
+        .expect("same-origin target request");
+    assert_eq!(same_target.header("authorization"), Some("Bearer same"));
+    assert_eq!(same_target.header("x-api-key"), Some("k"));
+
+    let cross_target = target
+        .requests()
+        .into_iter()
+        .find(|r| r.target == "/target")
+        .expect("cross-origin target request");
+    assert_eq!(cross_target.header("authorization"), None);
+    assert_eq!(cross_target.header("x-api-key"), Some("k"));
+}
+
+#[test]
+fn fetch_rejects_unsupported_schemes_credentials_and_bad_redirect_targets() {
+    let server = TestServer::start(|request| match request.target.as_str() {
+        "/to-credentials" => redirect(302, "http://user:pass@127.0.0.1:1/steal"),
+        "/to-file" => redirect(302, "file:///etc/passwd"),
+        "/to-ftp" => redirect(302, "ftp://example.com/file"),
+        _ => response(200, "OK", &[], b"ok"),
+    });
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            function track(name, promise) {{
+                promise.then(
+                    () => {{ out[name] = 'resolved'; }},
+                    (error) => {{ out[name] = error.name + ':' + error.message; }},
+                );
+            }}
+            track('ftp', fetch('ftp://example.com/file'));
+            track('credentials', fetch('http://user:pass@127.0.0.1:1/path'));
+            track('redirectCredentials', fetch('{cred}'));
+            track('redirectFile', fetch('{file}'));
+            track('redirectFtp', fetch('{ftp}'));
+            "#,
+            cred = server.url("/to-credentials"),
+            file = server.url("/to-file"),
+            ftp = server.url("/to-ftp")
+        ),
+    );
+    poll_until(
+        &mut core,
+        "out.ftp !== undefined && out.credentials !== undefined && out.redirectCredentials !== undefined && out.redirectFile !== undefined && out.redirectFtp !== undefined",
+        Duration::from_secs(5),
+    );
+    let ftp = eval_string(&mut core, "out.ftp");
+    assert!(
+        ftp.starts_with("TypeError:fetch failed: scheme 'ftp' is not supported"),
+        "ftp={ftp}"
+    );
+    let credentials = eval_string(&mut core, "out.credentials");
+    assert!(
+        credentials.starts_with("TypeError:Request: URL must not include credentials"),
+        "credentials={credentials}"
+    );
+    let redirect_credentials = eval_string(&mut core, "out.redirectCredentials");
+    assert!(
+        redirect_credentials
+            .starts_with("TypeError:fetch failed: redirect URL must not include credentials"),
+        "redirectCredentials={redirect_credentials}"
+    );
+    let redirect_file = eval_string(&mut core, "out.redirectFile");
+    assert!(
+        redirect_file.starts_with("TypeError:fetch failed: redirect to unsupported scheme 'file'"),
+        "redirectFile={redirect_file}"
+    );
+    let redirect_ftp = eval_string(&mut core, "out.redirectFtp");
+    assert!(
+        redirect_ftp.starts_with("TypeError:fetch failed: redirect to unsupported scheme 'ftp'"),
+        "redirectFtp={redirect_ftp}"
+    );
+    // The ftp:// URL and the credentialed URL never reached the server.
+    assert!(server.requests().iter().all(|r| r.target != "/path"));
+}
+
+#[test]
+fn fetch_pre_aborted_signal_rejects_without_a_request() {
+    let server = TestServer::start(|_| response(200, "OK", &[], b"never"));
+    let mut core = runtime();
+    let base = server.base();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            globalThis.c = new AbortController();
+            c.abort('pre-aborted');
+            fetch('{base}/never', {{ signal: c.signal }}).then(
+                () => {{ out.pre = 'resolved'; }},
+                (error) => {{ out.pre = 'rejected:' + error; }},
+            );
+            globalThis.d = new AbortController();
+            d.abort();
+            fetch('{base}/never', {{ signal: d.signal }}).then(
+                () => {{ out.def = 'resolved'; }},
+                (error) => {{ out.def = error.name + ':' + (error === d.signal.reason); }},
+            );
+            "#
+        ),
+    );
+    assert_eq!(eval_string(&mut core, "out.pre"), "rejected:pre-aborted");
+    assert_eq!(eval_string(&mut core, "out.def"), "AbortError:true");
+    let _ = core.poll_event_loop();
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        server.requests().is_empty(),
+        "pre-aborted fetch must not reach the server"
+    );
+}
+
+#[test]
+fn fetch_in_flight_abort_rejects_immediately_with_reason_and_releases_resources() {
+    let server = TestServer::start(|request| match request.target.as_str() {
+        "/slow" => {
+            thread::sleep(Duration::from_millis(300));
+            response(200, "OK", &[], b"late")
+        }
+        _ => response(200, "OK", &[], b"fast"),
+    });
+    let mut core = runtime();
+    // A URL object pre-created so Request construction does not allocate a
+    // fresh URN resource per call (URL -> rid is not what this test tracks).
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.urlObj = new URL('{slow}');
+            "#,
+            slow = server.url("/slow")
+        ),
+    );
+    let baseline = core.resource_count().expect("resources");
+    eval(
+        &mut core,
+        r#"
+        globalThis.out = {};
+        globalThis.c = new AbortController();
+        fetch(new Request(globalThis.urlObj), { signal: globalThis.c.signal }).then(
+            () => { out.result = 'resolved'; },
+            (error) => { out.result = 'rejected:' + error; },
+        );
+        c.abort('stop-now');
+        out.reason = c.signal.reason;
+        "#,
+    );
+    // `abort()` dispatches synchronously and the reaction runs in the eval's
+    // microtask drain, so the JS promise settles within the same turn.
+    assert_eq!(eval_string(&mut core, "out.reason"), "stop-now");
+    assert_eq!(eval_string(&mut core, "out.result"), "rejected:stop-now");
+    // The abort closes the per-request handle rid on the spot. What remains
+    // above the baseline is the controller's own handle plus the request's
+    // dependent signal handle created while aborting (two rids at most); a
+    // leaked fetch handle rid would push the count one higher.
+    let after_abort = core.resource_count().expect("resources");
+    assert!(
+        after_abort <= baseline + 2,
+        "fetch handle rid leaked after abort: baseline={baseline}, after={after_abort}"
+    );
+    // The next poll reaps the native pending promise bound to the handle.
+    let report = core.poll_event_loop();
+    assert!(
+        report.promises_aborted >= 1,
+        "expected the pending promise to be aborted, report={report:?}"
+    );
+    // Let the worker finish its in-flight response; its completion is ignored
+    // and nothing changes on the JS side or in the rid table.
+    server.wait_for_requests(1);
+    thread::sleep(Duration::from_millis(400));
+    for _ in 0..10 {
+        let _ = core.poll_event_loop();
+    }
+    assert_eq!(eval_string(&mut core, "out.result"), "rejected:stop-now");
+    assert_eq!(core.resource_count().expect("resources"), after_abort);
+}
+
+#[test]
+fn fetch_network_errors_reject_with_type_error() {
+    // A listener bound then dropped gives a port with no server behind it.
+    let dead = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let dead_addr = dead.local_addr().expect("addr");
+    drop(dead);
+    let server = TestServer::start(|_| Vec::new()); // closes without a response
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('http://{dead}/').then(
+                () => {{ out.refused = 'resolved'; }},
+                (error) => {{ out.refused = error.name + ':' + error.message; }},
+            );
+            fetch('{drop_url}').then(
+                () => {{ out.dropped = 'resolved'; }},
+                (error) => {{ out.dropped = error.name + ':' + error.message; }},
+            );
+            "#,
+            dead = dead_addr,
+            drop_url = server.url("/drop")
+        ),
+    );
+    poll_until(
+        &mut core,
+        "out.refused !== undefined && out.dropped !== undefined",
+        Duration::from_secs(10),
+    );
+    let refused = eval_string(&mut core, "out.refused");
+    assert!(
+        refused.starts_with("TypeError:fetch failed:"),
+        "refused={refused}"
+    );
+    let dropped = eval_string(&mut core, "out.dropped");
+    assert!(
+        dropped.starts_with("TypeError:fetch failed:"),
+        "dropped={dropped}"
+    );
+}
+
+#[test]
+fn fetch_response_body_lifecycle_bytes_arraybuffer_and_null_bodies() {
+    let server = TestServer::start(|request| match request.target.as_str() {
+        "/bytes" => response(200, "OK", &[], b"abc"),
+        "/empty" => response(200, "OK", &[], b""),
+        "/no-content" => b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_vec(),
+        _ => response(200, "OK", &[("content-length", "5")], b"hello"),
+    });
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{bytes}').then(
+                (r) => r.bytes().then((b) => {{
+                    out.bytes = [...b].join(',');
+                    out.isUint8 = b instanceof Uint8Array;
+                    return r.text().then(
+                        () => {{ out.second = 'resolved'; }},
+                        (error) => {{ out.second = error.name; }},
+                    );
+                }}),
+                (e) => {{ out.bytesError = e.message; }},
+            );
+            fetch('{empty}').then(
+                (r) => r.arrayBuffer().then((buffer) => {{
+                    out.arrayBuffer = buffer.byteLength;
+                    out.abInstance = buffer instanceof ArrayBuffer;
+                }}),
+                (e) => {{ out.emptyError = e.message; }},
+            );
+            fetch('{noContent}').then(
+                (r) => {{
+                    out.noContentStatus = r.status;
+                    return r.text().then((t) => {{
+                        out.noContentText = t;
+                        out.noContentBodyUsed = r.bodyUsed;
+                    }});
+                }},
+                (e) => {{ out.noContentError = e.message; }},
+            );
+            fetch('{head}', {{ method: 'HEAD' }}).then(
+                (r) => r.text().then((t) => {{
+                    out.headText = t;
+                    out.headBodyUsed = r.bodyUsed;
+                }}),
+                (e) => {{ out.headError = e.message; }},
+            );
+            "#,
+            bytes = server.url("/bytes"),
+            empty = server.url("/empty"),
+            noContent = server.url("/no-content"),
+            head = server.url("/head"),
+        ),
+    );
+    poll_until(
+        &mut core,
+        "out.second !== undefined && out.arrayBuffer !== undefined && out.noContentText !== undefined && out.headText !== undefined",
+        Duration::from_secs(5),
+    );
+    assert_eq!(eval_string(&mut core, "out.bytes"), "97,98,99");
+    assert_eq!(eval_string(&mut core, "out.isUint8"), "true");
+    assert_eq!(eval_string(&mut core, "out.second"), "TypeError");
+    assert_eq!(eval_string(&mut core, "out.arrayBuffer"), "0");
+    assert_eq!(eval_string(&mut core, "out.abInstance"), "true");
+    assert_eq!(eval_string(&mut core, "out.noContentStatus"), "204");
+    assert_eq!(eval_string(&mut core, "out.noContentText"), "");
+    assert_eq!(eval_string(&mut core, "out.noContentBodyUsed"), "false");
+    assert_eq!(eval_string(&mut core, "out.headText"), "");
+    assert_eq!(eval_string(&mut core, "out.headBodyUsed"), "false");
+}
+
+#[test]
+fn fetch_parallel_requests_settle_independently_and_release_resources() {
+    let server = TestServer::start(|request| match request.target.as_str() {
+        "/slow" => {
+            thread::sleep(Duration::from_millis(150));
+            response(200, "OK", &[], b"slow")
+        }
+        _ => response(200, "OK", &[], b"fast"),
+    });
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.slowUrl = new URL('{slow}');
+            globalThis.fastUrl = new URL('{fast}');
+            "#,
+            slow = server.url("/slow"),
+            fast = server.url("/fast")
+        ),
+    );
+    let baseline = core.resource_count().expect("resources");
+    eval(
+        &mut core,
+        r#"
+        globalThis.out = {};
+        globalThis.remaining = 3;
+        function finish(name, r) {
+            r.text().then((text) => {
+                out[name] = text;
+                remaining -= 1;
+                if (remaining === 0) { out.done = true; }
+            });
+        }
+        fetch(new Request(globalThis.fastUrl)).then((r) => finish('fast1', r));
+        fetch(new Request(globalThis.slowUrl)).then((r) => finish('slow', r));
+        fetch(new Request(globalThis.fastUrl)).then((r) => finish('fast2', r));
+        "#,
+    );
+    poll_until(
+        &mut core,
+        "globalThis.out.done === true",
+        Duration::from_secs(5),
+    );
+    assert_eq!(eval_string(&mut core, "out.fast1"), "fast");
+    assert_eq!(eval_string(&mut core, "out.fast2"), "fast");
+    assert_eq!(eval_string(&mut core, "out.slow"), "slow");
+    assert_eq!(core.resource_count().expect("resources"), baseline);
+}
+
+#[test]
+fn fetch_accepts_a_request_object_and_disturbs_its_body() {
+    let server = TestServer::start(|request| {
+        let body = String::from_utf8_lossy(&request.body);
+        response(
+            200,
+            "OK",
+            &[],
+            format!("{}:{}", request.method, body).as_bytes(),
+        )
+    });
+    let url = server.url("/echo");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            globalThis.req = new Request('{url}', {{ method: 'POST', body: 'from-request' }});
+            fetch(globalThis.req).then(
+                (r) => r.text().then((text) => {{ out.text = text; }}),
+                (error) => {{ out.error = error.name + ':' + error.message; }},
+            );
+            out.bodyUsed = globalThis.req.bodyUsed;
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.text !== undefined", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.text"), "POST:from-request");
+    assert_eq!(eval_string(&mut core, "out.bodyUsed"), "true");
+}

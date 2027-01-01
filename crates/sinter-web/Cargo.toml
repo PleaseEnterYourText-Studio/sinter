@@ -5,8 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Standard web platform primitives for the Sinter runtime: AbortController/AbortSignal, URL/URLSearchParams, Headers, Request/Response, later fetch."
+description = "Standard web platform primitives for the Sinter runtime: AbortController/AbortSignal, URL/URLSearchParams, Headers, Request/Response, fetch."
 
 [dependencies]
 sinter-core = { path = "../sinter-core" }
+bytes.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
 url.workspace = true

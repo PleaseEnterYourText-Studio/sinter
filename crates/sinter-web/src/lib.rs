@@ -6,7 +6,7 @@
 //! resource drop ordering. Node/Bun compatibility experiments belong to the
 //! separate `sinter-node-lite` crate, not here.
 //!
-//! # Implemented today (Week 4 Steps 1, 2a and 2b)
+//! # Implemented today (Week 4 Steps 1, 2a, 2b and 2c)
 //!
 //! [`WebExtension`] installs a JS-visible [`AbortController`]/`AbortSignal`
 //! wired to the core [`sinter_core::AbortHandle`] primitive:
@@ -35,9 +35,28 @@
 //!
 //! Step 2b adds `Request`/`Response` (`request_bootstrap.js`), pure JS on top
 //! of the three primitives above: method normalization, dictionary/enum
-//! validation, guarded header copies, string and `URLSearchParams` bodies with
-//! the spec's automatic content types, the body mixin (`text()`/`json()`), and
+//! validation, guarded header copies, string/`URLSearchParams`/`ArrayBuffer`
+//! /view bodies with the spec's automatic content types, the byte body mixin
+//! (`text()`/`json()`/`arrayBuffer()`/`bytes()`), and
 //! `Response.json`/`Response.redirect`/`Response.error`.
+//!
+//! Step 2c adds the global `fetch()` (`fetch_bootstrap.js`) and the byte body
+//! model:
+//!
+//! * bodies are private `Uint8Array`s; `ArrayBuffer` and
+//!   `TypedArray`/`DataView` inputs are copied on extraction, and network
+//!   responses fill the same slot from `CompletionValue::Bytes`;
+//! * `fetch(input, init)` builds a `Request`, calls the async `op_fetch`
+//!   (`fetch.rs`), decodes the response frame into a `Response`, and bridges
+//!   the request signal to a per-request `AbortHandle` rid that is closed as
+//!   soon as the fetch settles (abort rejects with `signal.reason`);
+//! * `fetch.rs` delegates each HTTP exchange to `ureq` 2.12 (HTTP/1.1
+//!   framing, rustls TLS for `https://`, transparent gzip decoding, one
+//!   keep-alive pool per runtime) and implements the Fetch Standard policy on
+//!   top: `follow`/`error`/`manual` redirects with the spec's method/body
+//!   rewrite and cross-origin credential stripping, a 20-hop limit, rejection
+//!   of credential-bearing or non-http(s) targets, a 64 MiB body cap, and
+//!   cooperative abort through the request's `AbortHandle`.
 //!
 //! # Known boundaries (documented, not bugs)
 //!
@@ -51,13 +70,21 @@
 //!   as the default `AbortError` when re-thrown via `throwIfAborted()`.
 //! * There is no base URL in the runtime yet, so `new Request(relative)` fails
 //!   with the same `TypeError` as an unparseable absolute URL.
-//! * Bodies are single strings: `ArrayBuffer`/`TypedArray`/`Blob`/`FormData`
-//!   bodies and the `body` `ReadableStream` wait for the bytes bridge, so the
-//!   body mixin offers `text()`/`json()` only.
+//! * Bodies are in-memory byte arrays, not streams: no `Blob`/`FormData`/
+//!   `ReadableStream` bodies and no `body` getter — the body mixin is the
+//!   whole-buffer `text()`/`json()`/`arrayBuffer()`/`bytes()` set.
+//! * `fetch()` has no origin/CORS model (every response is type `basic`), no
+//!   proxy, cookie jar or HTTP cache; `brotli` decoding is compiled out
+//!   (only gzip is decoded); `redirect: 'manual'` returns the redirect
+//!   response itself (Node's behaviour) instead of an opaque-redirect
+//!   filtered response; an in-flight ureq socket read cannot be interrupted,
+//!   so abort settles the JS promise at once and the worker discards its
+//!   result when the read returns.
 
 #![warn(missing_docs)]
 
 mod abort;
+mod fetch;
 mod url;
 
 pub use abort::{LAST_DEFERRED_PROMISE_ID, WebExtension};

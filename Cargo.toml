@@ -46,6 +46,14 @@ bytes = "=1.11.1"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.158"
 tempfile = "=3.27.0"
+# Verified 2027-01-01: ureq 2.12.1 (rust-version 1.71, MIT OR Apache-2.0) is
+# already resolved in Cargo.lock through libjs-sys's build-dependencies and
+# already compiled in the local target dir (rustls 0.23 + ring, webpki-roots
+# 0.26, base64 0.22, once_cell, log). `gzip` adds flate2 1.2.0, also already
+# in the lock; `brotli` would need brotli-decompressor 4.x, which is not in
+# the offline cache, so it stays off. ureq 2.x is synchronous (no tokio),
+# which matches sinter-core's worker-thread + completion-channel model.
+ureq = { version = "=2.12.1", default-features = false, features = ["tls", "gzip"] }
 
 # Deliberate: the pinned LibJS engine is a very large dependency tree and the
 # workspace disk budget is small. Workspace crates still get diagnostics.

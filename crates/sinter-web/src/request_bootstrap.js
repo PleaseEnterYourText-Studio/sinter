@@ -1,22 +1,24 @@
 // Bootstrap for the `web` extension: Fetch Standard `Request`/`Response`.
 //
 // Pure JS on top of the URL, Headers and AbortSignal primitives installed by
-// the earlier bootstrap scripts. No native resources are added here: a body is
-// a single string (the bytes bridge for ArrayBuffer/TypedArray/Blob bodies is
-// a separate step) and a signal is the existing AbortSignal. Object state
-// lives in module-private WeakMaps; user code cannot forge or tamper with the
-// guards, headers or body through own properties.
+// the earlier bootstrap scripts. No native resources are added here. Bodies
+// are held as private byte arrays (`Uint8Array`): string and URLSearchParams
+// inputs are UTF-8 encoded on extraction, ArrayBuffer/TypedArray/DataView
+// inputs are copied, and network responses (fetch) fill the same slot with
+// the raw bytes delivered by `CompletionValue::Bytes`. Object state lives in
+// module-private WeakMaps; user code cannot forge or tamper with the guards,
+// headers or body through own properties.
 //
 // Documented boundaries (not bugs):
 //   * the runtime has no base URL yet, so relative request URLs throw a
 //     TypeError exactly like a failed absolute parse;
-//   * bodies are string and URLSearchParams only — no Blob/FormData/streams;
-//   * `body` is not a ReadableStream, so the body mixin exposes `text()` and
-//     `json()` only (no arrayBuffer/bytes/formData);
+//   * no Blob/FormData/ReadableStream bodies — `body` is not a stream, so the
+//     body mixin is the whole-buffer `text`/`json`/`arrayBuffer`/`bytes` set;
 //   * a URLSearchParams body sets the form-urlencoded content type, a string
 //     body the text/plain one, both only when `content-type` is absent;
-//   * `Request.clone()` copies the string body without teeing a stream, so
-//     both copies stay independently readable (the spec tees a byte stream).
+//     byte bodies carry no automatic content type;
+//   * `Request.clone()` copies the body bytes without teeing a stream, so
+//     both copies stay independently readable.
 (() => {
     'use strict';
 
@@ -87,6 +89,144 @@
         return String(value);
     }
 
+    // WHATWG UTF-8 encode: unpaired surrogates become U+FFFD (BodyInit strings
+    // are USVStrings, so the replacement happens at the body boundary).
+    function encodeUtf8(text) {
+        const bytes = [];
+        for (let index = 0; index < text.length; index += 1) {
+            let code = text.charCodeAt(index);
+            if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+                const next = text.charCodeAt(index + 1);
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+                    index += 1;
+                }
+            }
+            if (code >= 0xd800 && code <= 0xdfff) {
+                code = 0xfffd;
+            }
+            if (code < 0x80) {
+                bytes.push(code);
+            } else if (code < 0x800) {
+                bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+            } else if (code < 0x10000) {
+                bytes.push(
+                    0xe0 | (code >> 12),
+                    0x80 | ((code >> 6) & 0x3f),
+                    0x80 | (code & 0x3f),
+                );
+            } else {
+                bytes.push(
+                    0xf0 | (code >> 18),
+                    0x80 | ((code >> 12) & 0x3f),
+                    0x80 | ((code >> 6) & 0x3f),
+                    0x80 | (code & 0x3f),
+                );
+            }
+        }
+        return Uint8Array.from(bytes);
+    }
+
+    // WHATWG UTF-8 decode with U+FFFD replacement for malformed sequences.
+    // An invalid byte is not consumed: it is reprocessed on its own, so a
+    // bad lead byte followed by ASCII yields one replacement then the ASCII.
+    function decodeUtf8(bytes) {
+        let result = '';
+        let chunk = [];
+        function flush() {
+            if (chunk.length > 0) {
+                result += String.fromCharCode.apply(null, chunk);
+                chunk = [];
+            }
+        }
+        function emit(codePoint) {
+            if (codePoint > 0xffff) {
+                const value = codePoint - 0x10000;
+                chunk.push(0xd800 + (value >> 10), 0xdc00 + (value & 0x3ff));
+            } else {
+                chunk.push(codePoint);
+            }
+            if (chunk.length >= 8192) {
+                flush();
+            }
+        }
+        let index = 0;
+        while (index < bytes.length) {
+            const lead = bytes[index];
+            if (lead < 0x80) {
+                emit(lead);
+                index += 1;
+                continue;
+            }
+            let needed;
+            let codePoint;
+            let lower = 0x80;
+            let upper = 0xbf;
+            if (lead >= 0xc2 && lead <= 0xdf) {
+                needed = 1;
+                codePoint = lead & 0x1f;
+            } else if (lead >= 0xe0 && lead <= 0xef) {
+                needed = 2;
+                codePoint = lead & 0x0f;
+                if (lead === 0xe0) {
+                    lower = 0xa0;
+                } else if (lead === 0xed) {
+                    upper = 0x9f;
+                }
+            } else if (lead >= 0xf0 && lead <= 0xf4) {
+                needed = 3;
+                codePoint = lead & 0x07;
+                if (lead === 0xf0) {
+                    lower = 0x90;
+                } else if (lead === 0xf4) {
+                    upper = 0x8f;
+                }
+            } else {
+                emit(0xfffd);
+                index += 1;
+                continue;
+            }
+            let cursor = index + 1;
+            let valid = true;
+            for (let seen = 0; seen < needed; seen += 1) {
+                const byte = cursor < bytes.length ? bytes[cursor] : -1;
+                const low = seen === 0 ? lower : 0x80;
+                const high = seen === 0 ? upper : 0xbf;
+                if (byte < low || byte > high) {
+                    valid = false;
+                    break;
+                }
+                codePoint = (codePoint << 6) | (byte & 0x3f);
+                cursor += 1;
+            }
+            if (!valid) {
+                emit(0xfffd);
+                // Reprocess the offending byte (or stop at EOF).
+                index = cursor;
+                continue;
+            }
+            emit(codePoint);
+            index = cursor;
+        }
+        flush();
+        return result;
+    }
+
+    // Latin-1 wire string for body bytes: each char code 0..255 is one byte.
+    // Op arguments are strings until the synchronous bytes bridge (gap #3)
+    // lands; the native fetch op decodes one char back to one byte.
+    function bytesToWire(bytes) {
+        let out = '';
+        const chunk = 0x8000;
+        for (let offset = 0; offset < bytes.length; offset += chunk) {
+            out += String.fromCharCode.apply(
+                null,
+                bytes.subarray(offset, offset + chunk),
+            );
+        }
+        return out;
+    }
+
     // WebIDL dictionary conversion: undefined/null become an empty dictionary,
     // any primitive is a TypeError, any object is read as-is.
     function dictionary(value, what) {
@@ -142,45 +282,69 @@
         }
     }
 
-    // "extract a body" reduced to the representations the runtime can carry
-    // today. Returns `{ text, type }` — the Fetch Standard's body carries its
-    // own MIME type — or null when there is no body.
+    // "extract a body" for the representations the runtime can carry today.
+    // Returns `{ bytes, type }` — the Fetch Standard's body carries its own
+    // MIME type — or null when there is no body. Byte sources are copied so a
+    // caller mutating its buffer cannot change the extracted body afterwards.
     function extractBody(body) {
         if (body === undefined || body === null) {
             return null;
         }
         if (typeof body === 'string') {
-            return { text: body, type: 'text/plain;charset=UTF-8' };
+            return {
+                bytes: encodeUtf8(body),
+                type: 'text/plain;charset=UTF-8',
+            };
         }
         if (body instanceof URLSearchParams) {
             return {
-                text: body.toString(),
+                bytes: encodeUtf8(body.toString()),
                 type: 'application/x-www-form-urlencoded;charset=UTF-8',
             };
         }
+        if (body instanceof ArrayBuffer) {
+            return { bytes: new Uint8Array(body.slice(0)), type: null };
+        }
+        if (ArrayBuffer.isView(body)) {
+            const view = new Uint8Array(
+                body.buffer,
+                body.byteOffset,
+                body.byteLength,
+            );
+            return { bytes: new Uint8Array(view), type: null };
+        }
         throw new TypeError(
-            'unsupported body type: only string and URLSearchParams bodies ' +
-                'exist before the bytes bridge lands',
+            'unsupported body type: string, URLSearchParams, ArrayBuffer or ' +
+                'TypedArray/DataView only (no Blob/FormData/ReadableStream)',
         );
     }
 
     // Body mixin consumption, shared by Request and Response states. A null
-    // body is not "disturbed": consuming it resolves with the empty string
-    // and leaves bodyUsed false, matching the Fetch Standard's bodyUsed
-    // getter (true only for a non-null disturbed body).
-    function consumeText(state) {
-        if (state.bodyText === null) {
-            return Promise.resolve('');
+    // body is not "disturbed": consuming it resolves with empty bytes and
+    // leaves bodyUsed false, matching the Fetch Standard's bodyUsed getter
+    // (true only for a non-null disturbed body). The resolved buffer is a
+    // copy, so callers can mutate it freely.
+    function consumeBytes(state) {
+        if (state.bodyBytes === null) {
+            return Promise.resolve(new Uint8Array(0));
         }
         if (state.bodyUsed) {
             return Promise.reject(new TypeError('Body has already been consumed'));
         }
         state.bodyUsed = true;
-        return Promise.resolve(state.bodyText);
+        return Promise.resolve(state.bodyBytes.slice());
+    }
+
+    function consumeText(state) {
+        return consumeBytes(state).then(decodeUtf8);
     }
 
     function consumeJson(state) {
         return consumeText(state).then((text) => JSON.parse(text));
+    }
+
+    function consumeArrayBuffer(state) {
+        return consumeBytes(state).then((bytes) => bytes.buffer);
     }
 
     // "reason-phrase" token: HTAB, SP..VCHAR, obs-text (0x80..0xFF).
@@ -356,25 +520,24 @@
         // it only survives when the headers themselves are copied).
         const bodyOption = options.body;
         const hasInitBody = bodyOption !== undefined && bodyOption !== null;
-        const baseHasBody = base !== null && baseState.bodyText !== null;
+        const baseHasBody = base !== null && baseState.bodyBytes !== null;
         if ((hasInitBody || baseHasBody) && (method === 'GET' || method === 'HEAD')) {
             throw new TypeError('Request: ' + method + ' requests cannot have a body');
         }
-        let bodyText = null;
-        let bodyType = null;
+        let bodyBytes = null;
         if (hasInitBody) {
             const extracted = extractBody(bodyOption);
-            bodyText = extracted.text;
-            bodyType = extracted.type;
-            setDefaultContentType(headers, bodyType);
+            bodyBytes = extracted.bytes;
+            if (extracted.type !== null) {
+                setDefaultContentType(headers, extracted.type);
+            }
         } else if (baseHasBody) {
             if (baseState.bodyUsed) {
                 throw new TypeError(
                     'Request: the input Request body has already been used',
                 );
             }
-            bodyText = baseState.bodyText;
-            bodyType = baseState.bodyType;
+            bodyBytes = baseState.bodyBytes;
             if (disturbBase) {
                 baseState.bodyUsed = true;
             }
@@ -406,8 +569,7 @@
             method,
             headers,
             signal,
-            bodyText,
-            bodyType,
+            bodyBytes,
             bodyUsed: false,
             redirect,
             mode,
@@ -441,6 +603,8 @@
 
         text() { return consumeText(requestStateOf(this)); }
         json() { return consumeJson(requestStateOf(this)); }
+        arrayBuffer() { return consumeArrayBuffer(requestStateOf(this)); }
+        bytes() { return consumeBytes(requestStateOf(this)); }
 
         // Cloning copies the body (not shared), so both the original and the
         // clone stay readable; the original is not disturbed.
@@ -483,9 +647,9 @@
             headers = guardedHeaders('response', headersOption);
         }
         const extracted = extractBody(body);
-        const bodyText = extracted === null ? null : extracted.text;
+        const bodyBytes = extracted === null ? null : extracted.bytes;
         const bodyType = extracted === null ? null : extracted.type;
-        if (bodyText !== null && NULL_BODY_STATUSES.has(status)) {
+        if (bodyBytes !== null && NULL_BODY_STATUSES.has(status)) {
             throw new TypeError(
                 'Response: status ' + status + ' cannot have a body',
             );
@@ -497,8 +661,7 @@
             status,
             statusText,
             headers,
-            bodyText,
-            bodyType,
+            bodyBytes,
             bodyUsed: false,
             type: 'default',
             url: '',
@@ -525,6 +688,8 @@
 
         text() { return consumeText(responseStateOf(this)); }
         json() { return consumeJson(responseStateOf(this)); }
+        arrayBuffer() { return consumeArrayBuffer(responseStateOf(this)); }
+        bytes() { return consumeBytes(responseStateOf(this)); }
 
         clone() {
             const state = responseStateOf(this);
@@ -541,8 +706,7 @@
                     internals.guardOf(state.headers),
                     state.headers,
                 ),
-                bodyText: state.bodyText,
-                bodyType: state.bodyType,
+                bodyBytes: state.bodyBytes,
                 bodyUsed: false,
                 type: state.type,
                 url: state.url,
@@ -558,8 +722,7 @@
                 status: 0,
                 statusText: '',
                 headers: internals.createHeaders('immutable'),
-                bodyText: null,
-                bodyType: null,
+                bodyBytes: null,
                 bodyUsed: false,
                 type: 'error',
                 url: '',
@@ -601,8 +764,7 @@
                     'Response: status ' + state.status + ' cannot have a body',
                 );
             }
-            state.bodyText = text;
-            state.bodyType = 'application/json';
+            state.bodyBytes = encodeUtf8(text);
             if (!state.headers.has('content-type')) {
                 state.headers.append('content-type', 'application/json');
             }
@@ -624,7 +786,9 @@
 
     // Internal reader for the Step-2c fetch op: one place that turns a Request
     // into the plain record the native side consumes, reusing the guard-aware
-    // header serialization instead of a second normalization path.
+    // header serialization instead of a second normalization path. The body
+    // crosses the op boundary as a Latin-1 wire string (one char per byte) or
+    // null when the request has no body.
     globalThis.web.__requestForFetch = (request) => {
         if (!(request instanceof Request)) {
             throw new TypeError('web.__requestForFetch expects a Request');
@@ -634,7 +798,7 @@
             url: state.url,
             method: state.method,
             headers: internals.headersSorted(state.headers),
-            body: state.bodyText,
+            body: state.bodyBytes === null ? null : bytesToWire(state.bodyBytes),
             signal: state.signal,
             redirect: state.redirect,
             mode: state.mode,
@@ -646,4 +810,30 @@
             keepalive: state.keepalive,
         };
     };
+
+    // Bridges used by fetch_bootstrap.js: build a network Response from the
+    // decoded native frame, and encode request bodies into the same Latin-1
+    // wire form. Response headers are immutable (the Fetch Standard's "fetch
+    // response" head has an immutable guard), and the body bytes are the ones
+    // decoded from the response (never a JS string).
+    internals.createFetchResponse = (record) => {
+        const headers = internals.createHeaders('immutable');
+        for (const [name, value] of record.headers) {
+            internals.appendRaw(headers, name, value);
+        }
+        const response = Object.create(Response.prototype);
+        responseState.set(response, {
+            status: record.status,
+            statusText: record.statusText,
+            headers,
+            bodyBytes: record.bodyBytes,
+            bodyUsed: false,
+            type: 'basic',
+            url: record.url,
+            redirected: record.redirected,
+        });
+        return response;
+    };
+    internals.decodeUtf8 = decodeUtf8;
+    internals.bytesToWire = bytesToWire;
 })();

@@ -38,13 +38,15 @@ pub const LAST_DEFERRED_PROMISE_ID: &str = "web.last_deferred_promise_id";
 
 /// Bootstrap scripts, concatenated at compile time. Order matters: the
 /// abort bootstrap installs the `web` namespace that the later scripts
-/// extend, and `URL`/`URLSearchParams` plus `Headers` must exist before the
-/// request bootstrap builds `Request`/`Response` on top of them.
+/// extend, `URL`/`URLSearchParams` plus `Headers` must exist before the
+/// request bootstrap builds `Request`/`Response` on top of them, and the
+/// fetch bootstrap needs `Request`/`Response` plus the shared internals.
 const BOOTSTRAP: &str = concat!(
     include_str!("abort_bootstrap.js"),
     include_str!("url_bootstrap.js"),
     include_str!("headers_bootstrap.js"),
     include_str!("request_bootstrap.js"),
+    include_str!("fetch_bootstrap.js"),
 );
 
 fn op_new_abort_controller(
@@ -122,6 +124,7 @@ impl Extension for WebExtension {
             OpDescriptor::asynchronous("op_defer_with_signal", op_defer_with_signal),
         ];
         ops.extend(crate::url::descriptors());
+        ops.extend(crate::fetch::descriptors());
         ops
     }
 

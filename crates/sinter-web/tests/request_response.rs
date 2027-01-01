@@ -816,3 +816,61 @@ fn request_no_cors_guard_restricts_methods_and_headers() {
         ],
     );
 }
+
+/// Step 2c: bodies are private byte arrays; ArrayBuffer/typed-view inputs are
+/// copied on extraction, `bytes()`/`arrayBuffer()` expose those bytes,
+/// strings encode/decode as UTF-8 (lone surrogates and invalid bytes become
+/// U+FFFD), and byte bodies carry no automatic content type.
+#[test]
+fn request_and_response_body_byte_model() {
+    let mut core = runtime();
+    eval(
+        &mut core,
+        r#"
+        globalThis.out = {};
+        const view = new Uint8Array([65, 66, 67, 68]);
+        const req = new Request('https://example.com/bin', {
+            method: 'POST',
+            body: view.subarray(1, 3),
+        });
+        out.byteBodyType =
+            req.headers.get('content-type') === null ? 'null' : 'set';
+        view[1] = 0;
+        req.arrayBuffer().then((buffer) => {
+            out.requestBytes = [...new Uint8Array(buffer)].join(',');
+        });
+        const bufferSource = new Uint8Array([0, 255]).buffer;
+        const req2 = new Request('https://example.com/ab', {
+            method: 'POST',
+            body: bufferSource,
+        });
+        req2.bytes().then((bytes) => {
+            out.bufferBody = [...bytes].join(',');
+        });
+        const res = new Response('héllo');
+        res.bytes().then((bytes) => {
+            out.utf8Bytes = [...bytes].join(',');
+        });
+        const bad = new Response(new Uint8Array([0xff, 0x41]));
+        bad.text().then((text) => {
+            out.replacement =
+                text.length + ':' + text.charCodeAt(0).toString(16) + ':' + text.charCodeAt(1);
+        });
+        const lone = new Response('\ud800');
+        lone.bytes().then((bytes) => {
+            out.lone = [...bytes].join(',');
+        });
+        "#,
+    );
+    assert_all(
+        &mut core,
+        &[
+            ("out.byteBodyType", "null"),
+            ("out.requestBytes", "66,67"),
+            ("out.bufferBody", "0,255"),
+            ("out.utf8Bytes", "104,195,169,108,108,111"),
+            ("out.replacement", "2:fffd:65"),
+            ("out.lone", "239,191,189"),
+        ],
+    );
+}
