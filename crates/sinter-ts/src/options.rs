@@ -15,10 +15,14 @@
 ///   `node:*`/dynamic-import/`.node` rejection rules, changed cycle
 ///   detection.
 ///
+/// History: `v2` = Week-3 pipeline; `v3` = Week-4 Step-3 exploration slice —
+/// allow-listed `node:*` builtins (`node:path`, `node:events`) pass the parse
+/// gate and become builtin dependencies instead of being blocked.
+///
 /// Bumping is safe-direction-by-construction: old disk-cache entries simply
 /// miss and are recompiled, never reused or corrupted. Adding oxc as a new
 /// generation also lands here (see `fingerprint`).
-pub const PIPELINE_VERSION: &str = "v2";
+pub const PIPELINE_VERSION: &str = "v3";
 
 /// Options that affect how a module is compiled.
 ///

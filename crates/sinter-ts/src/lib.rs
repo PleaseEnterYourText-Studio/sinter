@@ -31,10 +31,15 @@
 //! * `require("./x")` with a string literal is normalized into a graph edge;
 //!   executing CJS-style modules is Week-5 work (module execution).
 //! * Bare Node builtins without the `node:` prefix surface as resolution
-//!   errors; `node:*` is gated by the shared allow list (`node_allow`
-//!   module) — empty today, so everything is blocked. The same constant is
-//!   the single source of truth for `sinter-node-lite`'s export table; see
-//!   its module docs for the invariant.
+//!   errors. `node:*` is gated by the shared allow list (`node_allow` module):
+//!   the Week-4 Step-3 exploration slice allows `node:path` and `node:events`;
+//!   allow-listed specifiers pass the gate, are recorded as builtin
+//!   dependencies on the importing [`ModuleNode`] (no file resolution, no
+//!   graph node) and are served by `sinter-node-lite` at runtime. Every other
+//!   `node:*` specifier — and every deep subpath such as `node:path/posix` —
+//!   is still rejected with [`LoaderError::BuiltinBlocked`]. The same constant
+//!   is the single source of truth for `sinter-node-lite`'s export table; see
+//!   `node_allow` for the invariant.
 
 #![warn(missing_docs)]
 

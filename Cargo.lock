@@ -2000,6 +2000,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sinter-node-lite"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sinter-core",
+ "sinter-ts",
+ "sinter-web",
+ "tempfile",
+]
+
+[[package]]
 name = "sinter-ts"
 version = "0.1.0"
 dependencies = [

@@ -2,9 +2,12 @@
 //!
 //! [`Loader::load`] builds a [`ModuleGraph`] from an entry file:
 //!
-//! 1. **Interception before resolution.** `node:*` builtins, `.node` native
-//!    addons and dynamic `require(expr)`/`import(expr)` are rejected with the
-//!    module chain — a bad graph never reaches compile, let alone the runtime.
+//! 1. **Interception before resolution.** Disallowed `node:*` builtins,
+//!    `.node` native addons and dynamic `require(expr)`/`import(expr)` are
+//!    rejected with the module chain — a bad graph never reaches compile, let
+//!    alone the runtime. Allow-listed `node:*` specifiers (`node_allow`) have
+//!    no file to resolve: they are recorded as builtin dependencies of the
+//!    importing node and served by `sinter-node-lite` at runtime.
 //! 2. **One canonical identity per file.** Every specifier resolves through
 //!    `oxc_resolver` (extension completion, exports/conditions, node_modules)
 //!    and is canonicalized, so `./a` and `./a.ts` are the same node.
@@ -42,6 +45,10 @@ pub struct Loader {
 }
 
 /// A compiled module graph: nodes in DFS discovery order, edges as indices.
+///
+/// Only source files become nodes; allow-listed `node:*` builtins are
+/// recorded per node in [`ModuleNode::builtin_dependencies`] and resolved by
+/// the runtime's builtin registry instead.
 #[derive(Debug)]
 pub struct ModuleGraph {
     /// Index of the entry module in [`ModuleGraph::nodes`].
@@ -57,11 +64,22 @@ pub struct ModuleNode {
     pub path: PathBuf,
     /// Compiled output (shared with the cache).
     pub module: Arc<CompiledModule>,
-    /// Canonical paths of the dependency files, in source order (parallel to
-    /// [`CompiledModule::dependencies`]).
+    /// Canonical paths of the file dependencies, in source order.
+    ///
+    /// Parallel to [`Self::edges`] and to the non-builtin entries of
+    /// [`CompiledModule::dependencies`].
     pub dependency_paths: Vec<PathBuf>,
-    /// Indices of the dependency nodes, in source order.
+    /// Indices of the file dependency nodes, in source order.
     pub edges: Vec<usize>,
+    /// Allow-listed `node:*` specifiers imported by this module, in source
+    /// order.
+    ///
+    /// Builtins have no file and no graph node: `sinter-node-lite` serves
+    /// them from its runtime registry. Walking
+    /// [`CompiledModule::dependencies`] in order classifies each entry —
+    /// allow-listed `node:*` specifiers consume the next builtin dependency,
+    /// everything else the next file edge.
+    pub builtin_dependencies: Vec<String>,
     /// Whether the compiled output came from the cache (memory or disk)
     /// instead of being compiled during this `load`.
     pub from_cache: bool,
@@ -303,6 +321,7 @@ impl Builder<'_> {
             module: Arc::new(module.clone()),
             dependency_paths: Vec::with_capacity(module.dependencies.len()),
             edges: Vec::with_capacity(module.dependencies.len()),
+            builtin_dependencies: Vec::new(),
             from_cache,
         });
         self.index.insert(path.clone(), index);
@@ -310,6 +329,15 @@ impl Builder<'_> {
 
         for specifier in &module.dependencies {
             self.loader.check_specifier(specifier, chain)?;
+            if node_allow::builtin_allowed(specifier) {
+                // Allow-listed builtin: served by the runtime registry
+                // (`sinter-node-lite`), so there is no file to resolve and no
+                // child node to compile.
+                self.nodes[index]
+                    .builtin_dependencies
+                    .push(specifier.clone());
+                continue;
+            }
             let resolved = self.loader.resolve_specifier(&path, specifier, chain)?;
             let child = self.visit(resolved.clone(), chain)?;
             self.nodes[index].edges.push(child);

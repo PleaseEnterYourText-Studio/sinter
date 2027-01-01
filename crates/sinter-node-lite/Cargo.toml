@@ -1,0 +1,17 @@
+[package]
+name = "sinter-node-lite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in Node compatibility slice for the Sinter runtime: allow-listed node:* builtins (node:path, node:events) behind a runtime module registry."
+
+[dependencies]
+sinter-core = { path = "../sinter-core" }
+sinter-ts = { path = "../sinter-ts" }
+serde_json.workspace = true
+
+[dev-dependencies]
+sinter-web = { path = "../sinter-web" }
+tempfile.workspace = true

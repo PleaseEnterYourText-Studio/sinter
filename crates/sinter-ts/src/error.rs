@@ -76,8 +76,8 @@ pub enum LoaderError {
     },
     /// A `node:*` builtin (or other engine-provided builtin) was imported
     /// but is not in the shared allow list
-    /// ([`NODE_BUILTIN_ALLOW_LIST`](crate::NODE_BUILTIN_ALLOW_LIST); empty
-    /// until `sinter-node-lite` ships, Week 4).
+    /// ([`NODE_BUILTIN_ALLOW_LIST`](crate::NODE_BUILTIN_ALLOW_LIST); the
+    /// Week-4 Step-3 slice lists `node:path` and `node:events`).
     #[error(
         "builtin module `{specifier}` is not allow-listed\n  module chain: {chain}\n  help: `node:*` builtins are gated by sinter-ts::node_allow; entries are added once sinter-node-lite registers their runtime ops"
     )]

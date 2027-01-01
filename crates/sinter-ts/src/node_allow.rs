@@ -15,20 +15,23 @@
 //!   would exist for modules the pipeline always rejects (dead surface that
 //!   invites drift).
 //!
-//! Until `sinter-node-lite` lands, the list is empty: the parse stage blocks
-//! every `node:*` import (locked by `pipeline.rs` tests). When it lands, it
-//! depends on this crate (`sinter-node-lite → sinter-ts` is an allowed
-//! dependency direction per `scripts/check-deps.py`) and registers its ops
-//! from [`NODE_LITE_EXPORT_TABLE`] — never from a second hand-written list.
+//! The Week-4 Step-3 exploration slice allows `node:path` and `node:events`:
+//! `sinter-node-lite` depends on this crate (`sinter-node-lite → sinter-ts` is
+//! an allowed dependency direction per `scripts/check-deps.py`) and derives
+//! its runtime surface from [`NODE_LITE_EXPORT_TABLE`] — never from a second
+//! hand-written list. Its bootstrap rejects any drift between the table and
+//! the modules it registers, and every other `node:*` specifier stays
+//! blocked by the parse gate (locked by `pipeline.rs` tests).
 
 /// The `node:*` specifiers the platform exposes end-to-end: `sinter-ts`
 /// allows them at the parse stage **and** `sinter-node-lite` registers an
 /// op/bootstrap for them at runtime.
 ///
 /// Order is irrelevant; entries are bare specifiers including the `node:`
-/// prefix (`"node:path"`, `"node:events"`, ...). Empty today — see the
-/// module docs for the rollout contract.
-pub const NODE_BUILTIN_ALLOW_LIST: &[&str] = &[];
+/// prefix (`"node:path"`, `"node:events"`, ...). Add an entry only together
+/// with its runtime module in `sinter-node-lite`; the crate's bootstrap
+/// refuses to start when the table and the registered modules disagree.
+pub const NODE_BUILTIN_ALLOW_LIST: &[&str] = &["node:path", "node:events"];
 
 /// The `node:*` surface `sinter-node-lite` must register.
 ///
@@ -99,12 +102,18 @@ mod invariant_tests {
     }
 
     #[test]
-    fn empty_list_blocks_everything() {
-        // The rollout starts fully blocked; pipeline.rs integration tests
-        // lock the same behaviour through the public Loader API.
-        assert!(NODE_BUILTIN_ALLOW_LIST.is_empty());
-        assert!(!builtin_allowed("node:path"));
+    fn blocked_builtins_and_deep_subpaths_stay_blocked() {
+        // The Step-3 slice is closed: everything else is rejected. pipeline.rs
+        // integration tests lock the same behaviour through the public Loader
+        // API.
+        assert!(!builtin_allowed("node:fs"));
         assert!(!builtin_allowed("node:fs/promises"));
+        assert!(
+            !builtin_allowed("node:path/posix"),
+            "deep subpaths stay blocked even under an allow-listed parent"
+        );
+        assert!(!builtin_allowed("node:events/once"));
+        assert!(!builtin_allowed("node:"));
         assert!(
             !builtin_allowed("path"),
             "bare form is not this gate's subject"
@@ -112,12 +121,16 @@ mod invariant_tests {
     }
 
     #[test]
-    fn allowed_entries_pass_the_gate() {
-        // A non-empty hypothetical list exercises the acceptance branch;
-        // works on any future contents because the helper is a thin lookup.
-        let candidate = NODE_BUILTIN_ALLOW_LIST.first().copied();
-        if let Some(specifier) = candidate {
-            assert!(builtin_allowed(specifier));
+    fn slice_entries_pass_the_gate() {
+        // The Step-3 exploration slice: both entries are allow-listed end to
+        // end. Any future expansion updates this test deliberately.
+        assert!(builtin_allowed("node:path"));
+        assert!(builtin_allowed("node:events"));
+        for specifier in NODE_BUILTIN_ALLOW_LIST {
+            assert!(
+                builtin_allowed(specifier),
+                "{specifier} must pass its own gate"
+            );
         }
     }
 }

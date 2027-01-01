@@ -330,6 +330,97 @@ fn tsx_is_lowered_with_the_classic_jsx_runtime() {
 }
 
 #[test]
+fn allow_listed_builtins_become_builtin_dependencies_not_nodes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/main.ts",
+        "import path from 'node:path';\nimport './lib';\nimport { EventEmitter } from 'node:events';\nexport const p = path.join('a', 'b');\nexport { EventEmitter };\n",
+    );
+    write(dir.path(), "src/lib.ts", "export const x = 1;\n");
+
+    let (graph, _) = load_ok(dir.path(), "src/main.ts", TsOptions::new(), None);
+    assert_eq!(graph.nodes.len(), 2, "builtins are not file nodes");
+    let main = &graph.nodes[graph.entry];
+    assert_eq!(
+        main.module.dependencies,
+        ["node:path", "./lib", "node:events"]
+    );
+    assert_eq!(main.builtin_dependencies, ["node:path", "node:events"]);
+    assert_eq!(main.edges, [1], "only ./lib has a file node");
+    assert_eq!(main.dependency_paths.len(), 1);
+    assert!(main.dependency_paths[0].ends_with("src/lib.ts"));
+}
+
+#[test]
+fn literal_require_of_an_allowed_builtin_is_a_builtin_dependency() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/main.ts",
+        "const path = require('node:path');\nexport const p = path.join('a', 'b');\n",
+    );
+
+    let (graph, _) = load_ok(dir.path(), "src/main.ts", TsOptions::new(), None);
+    assert_eq!(graph.nodes.len(), 1);
+    let main = &graph.nodes[graph.entry];
+    assert_eq!(main.module.dependencies, ["node:path"]);
+    assert_eq!(main.builtin_dependencies, ["node:path"]);
+    assert!(main.edges.is_empty());
+}
+
+#[test]
+fn deep_subpaths_of_allowed_builtins_stay_blocked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/main.ts",
+        "import posix from 'node:path/posix';\nexport { posix };\n",
+    );
+
+    let mut loader = Loader::new(dir.path(), TsOptions::new(), None);
+    let error = loader
+        .load(Path::new("src/main.ts"))
+        .expect_err("deep subpaths are never allowed");
+    match error {
+        LoaderError::BuiltinBlocked { specifier, chain } => {
+            assert_eq!(specifier, "node:path/posix");
+            assert!(chain.to_display_string().contains("main.ts"));
+        }
+        other => panic!("expected BuiltinBlocked, got {other:?}"),
+    }
+}
+
+#[test]
+fn bare_builtin_name_is_not_rewritten_to_the_node_prefix() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/main.ts",
+        "import path from 'path';\nexport { path };\n",
+    );
+
+    let mut loader = Loader::new(dir.path(), TsOptions::new(), None);
+    let error = loader
+        .load(Path::new("src/main.ts"))
+        .expect_err("bare 'path' is not a node: specifier");
+    match error {
+        LoaderError::Resolve {
+            specifier,
+            importer,
+            ..
+        } => {
+            assert_eq!(specifier, "path");
+            assert!(
+                importer.ends_with("main.ts"),
+                "importer is named: {importer}"
+            );
+        }
+        other => panic!("expected Resolve, got {other:?}"),
+    }
+}
+
+#[test]
 fn memory_cache_is_shared_within_one_loader() {
     let dir = tempfile::tempdir().expect("tempdir");
     write(dir.path(), "src/main.ts", "import './lib';\n");
