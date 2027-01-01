@@ -1,0 +1,8 @@
+{
+  "name": "sinter-ts-fixtures",
+  "private": true,
+  "description": "Type-check fixtures for the sinter-ts pipeline. `npm install` here, then scripts/gate.sh runs `tsc --noEmit` over them (skipped when tsc is unavailable).",
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

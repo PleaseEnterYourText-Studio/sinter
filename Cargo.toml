@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/sinter-libjs", "crates/sinter-core"]
-default-members = ["crates/sinter-libjs", "crates/sinter-core"]
+members = ["crates/sinter-libjs", "crates/sinter-core", "crates/sinter-ts"]
+default-members = ["crates/sinter-libjs", "crates/sinter-core", "crates/sinter-ts"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,30 @@ repository = "https://github.com/sinter-js/sinter"
 [workspace.dependencies]
 libjs-sys-upstream = { package = "libjs-sys", git = "https://github.com/tukijs/libjs-sys", rev = "7d709881ba8c2a2b83aa6d7b61527dce5500746b" }
 thiserror = "=2.0.18"
+# Verified 2027-01-01: 0.5.17 stable, rust-version 1.74, MIT OR Apache-2.0.
+crossbeam-channel = "0.5.17"
+# Verified 2027-01-01: oxc 0.165.x requires rustc 1.99.0 (workspace is pinned
+# to 1.98.0), so the oxc family is pinned to 0.164.0 (rust-version 1.98.0,
+# MIT, from github.com/oxc-project/oxc + `cargo info`). Re-evaluate when the
+# workspace toolchain moves.
+oxc_allocator = "=0.164.0"
+oxc_ast = "=0.164.0"
+oxc_ast_visit = "=0.164.0"
+oxc_diagnostics = "=0.164.0"
+oxc_span = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_semantic = "=0.164.0"
+oxc_transformer = "=0.164.0"
+oxc_codegen = { version = "=0.164.0", features = ["sourcemap"] }
+# Verified 2027-01-01: 11.25.1, rust-version 1.95.0, MIT (oxc-project/oxc-resolver).
+oxc_resolver = "=11.25.1"
+# Verified 2027-01-01: 0.11.3, rust-version 1.88, MIT OR Apache-2.0 (RustCrypto).
+sha2 = "=0.11.3"
+# Verified 2027-01-01: serde 1.0.230 / serde_json 1.0.158 (both rust-version
+# 1.71) and tempfile 3.27.0 (rust-version 1.63), MIT OR Apache-2.0.
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.158"
+tempfile = "=3.27.0"
 
 # Deliberate: the pinned LibJS engine is a very large dependency tree and the
 # workspace disk budget is small. Workspace crates still get diagnostics.

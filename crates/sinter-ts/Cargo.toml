@@ -1,0 +1,27 @@
+[package]
+name = "sinter-ts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "TypeScript/ESM transpile-and-load pipeline for Sinter: oxc resolver + transformer, content-hash cache and module whitelist."
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_ast_visit.workspace = true
+oxc_diagnostics.workspace = true
+oxc_span.workspace = true
+oxc_parser.workspace = true
+oxc_semantic.workspace = true
+oxc_transformer.workspace = true
+oxc_codegen.workspace = true
+oxc_resolver.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

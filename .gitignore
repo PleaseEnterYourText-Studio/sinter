@@ -1,6 +1,9 @@
 # Build artifacts
 /target/
 
+# TypeScript fixture toolchain (typescript devDependency lives here)
+/crates/sinter-ts/fixtures/node_modules/
+
 # Local cargo home (offline cache workaround for NTFS)
 /.cargo-home/
 
