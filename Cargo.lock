@@ -2014,6 +2014,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sinter-web"
+version = "0.1.0"
+dependencies = [
+ "sinter-core",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,11 @@
+[package]
+name = "sinter-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standard web platform primitives for the Sinter runtime: AbortController/AbortSignal (Week 4 Step 1), later Headers/Request/Response/URL/fetch."
+
+[dependencies]
+sinter-core = { path = "../sinter-core" }

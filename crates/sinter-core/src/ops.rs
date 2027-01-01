@@ -230,6 +230,37 @@ impl<'a> OpInvocation<'a> {
     ///
     /// Same as [`Self::create_pending_promise`].
     pub fn create_cancellable_pending_promise(&mut self) -> Result<(u32, AbortHandle), OpError> {
+        let handle = AbortHandle::new();
+        let id = self.register_pending_promise(Some(handle.clone()))?;
+        Ok((id, handle))
+    }
+
+    /// Creates a pending promise bound to an existing [`AbortHandle`] and
+    /// returns its monotonically increasing id.
+    ///
+    /// This is the fetch-style op path: the op looks up a signal's handle
+    /// from [`OpState`], clones it, and binds it here, so aborting that
+    /// handle — from JavaScript via a controller op, from the owning thread,
+    /// or from a worker — rejects the promise with an `AbortError` at the
+    /// next `RuntimeCore::poll_event_loop`. Unlike
+    /// [`Self::create_cancellable_pending_promise`], the caller owns the
+    /// handle's lifetime and may share it across several promises or with a
+    /// worker.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::create_pending_promise`].
+    pub fn create_pending_promise_with_abort(
+        &mut self,
+        handle: AbortHandle,
+    ) -> Result<u32, OpError> {
+        self.register_pending_promise(Some(handle))
+    }
+
+    /// Shared registration path for async ops: validates the realm and the
+    /// pending table, creates the promise, roots it with an optional abort
+    /// handle, and returns its id.
+    fn register_pending_promise(&mut self, abort: Option<AbortHandle>) -> Result<u32, OpError> {
         let realm = self
             .vm
             .current_realm()
@@ -240,9 +271,7 @@ impl<'a> OpInvocation<'a> {
             ));
         };
         let promise = Promise::create(self.vm, realm);
-        let handle = AbortHandle::new();
-        let id = pending.register(promise, Some(handle.clone()));
-        Ok((id, handle))
+        Ok(pending.register(promise, abort))
     }
 
     /// Marks the pending promise `promise_id` as aborted.
