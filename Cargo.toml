@@ -54,6 +54,12 @@ tempfile = "=3.27.0"
 # the offline cache, so it stays off. ureq 2.x is synchronous (no tokio),
 # which matches sinter-core's worker-thread + completion-channel model.
 ureq = { version = "=2.12.1", default-features = false, features = ["tls", "gzip"] }
+# Verified 2027-01-01 (crates.io API): ring 0.17.14 is the newest stable
+# release (Apache-2.0 AND ISC, rust-version 1.66.0, not yanked) and is already
+# in Cargo.lock through rustls 0.23 (ureq's TLS backend), so the crate is
+# already unpacked and compiled in the offline cache. Backs sinter-web's
+# WebCrypto primitives: SystemRandom, SHA-1/2 digests, HMAC, AES-GCM.
+ring = "=0.17.14"
 
 # Deliberate: the pinned LibJS engine is a very large dependency tree and the
 # workspace disk budget is small. Workspace crates still get diagnostics.

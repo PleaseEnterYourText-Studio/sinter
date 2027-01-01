@@ -25,7 +25,9 @@ use std::fmt;
 
 use sinter_libjs::ak::Utf16String;
 use sinter_libjs::api::{
-    ErrorKind, PrimitiveString, Promise, Throw, ThrowCompletionOr, Utf16View, Value, Vm,
+    ArrayBufferOrder, ErrorKind, Object, PrimitiveString, Promise, Throw, ThrowCompletionOr,
+    TypedArrayBase, Uint8Array, Utf16View, Value, Vm, make_typed_array_with_buffer_witness_record,
+    typed_array_byte_length,
 };
 
 use crate::abort::AbortHandle;
@@ -392,6 +394,65 @@ impl<'a> OpInvocation<'a> {
             .to_utf16_string(self.vm)
             .map_err(|throw| OpError::Thrown(throw.value()))?;
         Ok(Some(Utf16View::of_string(&utf16).to_utf8()))
+    }
+
+    /// Copies the bytes of a `Uint8Array` argument into a new `Vec<u8>`.
+    ///
+    /// `undefined` (or a missing argument) returns `None`. Any other value
+    /// that is not a `Uint8Array` is a `TypeError` — callers that accept a
+    /// wider `BufferSource` (`ArrayBuffer`, other typed arrays, `DataView`)
+    /// should normalize the value in JavaScript first. The bytes are read on
+    /// the owning thread and copied, so the result is independent of later JS
+    /// mutations or buffer detaches. Out-of-bounds and detached views yield
+    /// an empty vector, matching `TypedArray` byte-length semantics.
+    pub fn arg_bytes(&self, index: usize) -> Result<Option<Vec<u8>>, OpError> {
+        let value = self.arg(index);
+        if value.is_undefined() {
+            return Ok(None);
+        }
+        let expected = || {
+            OpError::type_error(format!(
+                "{}: parameter {index} must be a Uint8Array",
+                self.name
+            ))
+        };
+        if !value.is_object() {
+            return Err(expected());
+        }
+        let Some(array) = value.as_object().downcast::<Uint8Array>() else {
+            return Err(expected());
+        };
+        let view: &TypedArrayBase = &array;
+        let witness = make_typed_array_with_buffer_witness_record(view, ArrayBufferOrder::SeqCst);
+        let length = typed_array_byte_length(&witness);
+        let mut bytes = vec![0u8; length];
+        if length > 0 {
+            view.viewed_array_buffer()
+                .copy_to(view.byte_offset(), &mut bytes);
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Allocates a `Uint8Array` copy of `bytes` in the running realm.
+    ///
+    /// The bytes are copied into a fresh `ArrayBuffer`, so JavaScript may
+    /// mutate its view freely. Intended for synchronous ops that return binary
+    /// data (async ops should use [`CompletionValue::Bytes`]); the result is
+    /// only valid for the current op call, like any [`Value`].
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`OpError::Internal`] when there is no running realm or the
+    /// engine cannot allocate the backing buffer.
+    pub fn bytes_value(&self, bytes: &[u8]) -> Result<Value, OpError> {
+        let realm = self
+            .vm
+            .current_realm()
+            .ok_or_else(|| OpError::internal("no current realm for a bytes result"))?;
+        let view = Uint8Array::create(self.vm, realm, bytes.len())
+            .map_err(|_| OpError::internal("failed to allocate a Uint8Array result"))?;
+        view.viewed_array_buffer().overwrite(0, bytes);
+        Ok(Value::from_object(view.upcast::<Object>()))
     }
 }
 

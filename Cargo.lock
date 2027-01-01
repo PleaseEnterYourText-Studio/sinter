@@ -2025,6 +2025,7 @@ name = "sinter-web"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "ring",
  "serde_json",
  "sinter-core",
  "ureq",

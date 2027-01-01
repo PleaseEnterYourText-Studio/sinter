@@ -40,6 +40,12 @@ fn op_defer(state: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<Op
     Ok(OpResult::Async { promise_id })
 }
 
+fn op_echo_bytes(_: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<OpResult, OpError> {
+    let mut bytes = invocation.arg_bytes(0)?.unwrap_or_default();
+    bytes.reverse();
+    Ok(OpResult::Sync(invocation.bytes_value(&bytes)?))
+}
+
 struct DemoExtension;
 
 impl Extension for DemoExtension {
@@ -54,6 +60,7 @@ impl Extension for DemoExtension {
             OpDescriptor::sync("op_close", op_close),
             OpDescriptor::sync("op_fail", op_fail),
             OpDescriptor::asynchronous("op_defer", op_defer),
+            OpDescriptor::sync("op_echo_bytes", op_echo_bytes),
         ]
     }
 
@@ -65,6 +72,7 @@ impl Extension for DemoExtension {
             close: (rid) => Deno.core.ops.op_close(rid),
             fail: () => Deno.core.ops.op_fail(),
             defer: () => Deno.core.ops.op_defer(),
+            echoBytes: (bytes) => Deno.core.ops.op_echo_bytes(bytes),
         };
         "#
     }
@@ -142,7 +150,7 @@ fn extension_ops_resources_and_bootstrap_work() {
     let mut core = RuntimeCore::new().expect("runtime");
     core.register_extension(DemoExtension).expect("register");
     assert_eq!(core.extension_names(), &["demo"]);
-    assert_eq!(core.ops().len(), 5);
+    assert_eq!(core.ops().len(), 6);
     assert!(core.ops().get("op_add").is_some());
 
     // Bootstrap installed the JS facade over Deno.core.ops.
@@ -192,6 +200,58 @@ fn extension_ops_resources_and_bootstrap_work() {
         Some("second")
     );
     assert_eq!(core.resource_count().expect("count"), 0);
+}
+
+#[test]
+fn op_bytes_arg_and_sync_bytes_result_round_trip() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(DemoExtension).expect("register");
+
+    // A subarray view reads only its own byte range and the result is an
+    // independent Uint8Array over a fresh ArrayBuffer.
+    let summary = core
+        .eval_script(
+            "bytes.js",
+            r#"
+            const source = new Uint8Array([1, 2, 3, 4, 5, 6]);
+            const view = source.subarray(1, 5);
+            const out = demo.echoBytes(view);
+            // Mutating the source after the op must not change the result.
+            source.fill(9);
+            const missingIsEmpty = demo.echoBytes(undefined);
+            out.constructor.name + ':' + Array.from(out).join(',') + ':' +
+                (out.buffer.byteLength === out.byteLength) + ':' +
+                (out.byteOffset === 0) + ':' +
+                Array.from(missingIsEmpty).length;
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(
+        core.value_to_string(summary).expect("to string"),
+        "Uint8Array:5,4,3,2:true:true:0"
+    );
+
+    // Non-Uint8Array arguments are rejected with a TypeError from the op
+    // boundary (JS wrappers normalize wider BufferSources before calling).
+    let error = core
+        .eval_script(
+            "bytes_type_error.js",
+            r#"
+            let result;
+            try {
+                demo.echoBytes([1, 2, 3]);
+            } catch (error) {
+                result = error.name + ':' + error.message;
+            }
+            result;
+            "#,
+        )
+        .expect("eval");
+    let error = core.value_to_string(error).expect("to string");
+    assert!(
+        error.starts_with("TypeError:op_echo_bytes: parameter 0 must be a Uint8Array"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
@@ -259,7 +319,7 @@ fn duplicate_extensions_and_ops_are_rejected() {
     assert!(matches!(err, SinterError::DuplicateOp { op: "op_add" }));
     // Nothing from the failed extension was installed.
     assert_eq!(core.extension_names(), &["demo"]);
-    assert_eq!(core.ops().len(), 5);
+    assert_eq!(core.ops().len(), 6);
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //! resource drop ordering. Node/Bun compatibility experiments belong to the
 //! separate `sinter-node-lite` crate, not here.
 //!
-//! # Implemented today (Week 4 Steps 1, 2a, 2b, 2c and 2d)
+//! # Implemented today (Week 4 Steps 1, 2a–2e)
 //!
 //! [`WebExtension`] installs a JS-visible [`AbortController`]/`AbortSignal`
 //! wired to the core [`sinter_core::AbortHandle`] primitive:
@@ -86,6 +86,25 @@
 //!   before `op_fetch` is called, so uploads remain whole-body while the
 //!   public `body`/`bodyUsed` semantics stay stream-shaped.
 //!
+//! Step 2e adds `crypto`/`crypto.subtle` (`crypto.rs`, `crypto_bootstrap.js`)
+//! over `ring` 0.17.14:
+//!
+//! * `crypto.getRandomValues` (integer typed arrays, 65,536-byte quota),
+//!   `crypto.randomUUID` (RFC 4122 v4), and `crypto.subtle.digest` for
+//!   SHA-1/SHA-256/SHA-384/SHA-512;
+//! * HMAC (`generateKey`/`importKey`/`exportKey`/`sign`/`verify`, raw format,
+//!   constant-time verification via `ring::hmac::verify`) and AES-GCM
+//!   (`generateKey`/`importKey`/`exportKey`/`encrypt`/`decrypt`, 128/256-bit
+//!   keys, 12-byte IV, 128-bit tag);
+//! * `CryptoKey` metadata (`type`, `extractable`, `algorithm`, `usages`) is
+//!   exposed through getters that return fresh copies; key bytes live in a
+//!   private `WeakMap` slot and are copied into each async op, so keys hold
+//!   no native resources and cannot leak rids;
+//! * async ops run on short-lived `sinter-crypto` workers and resolve with
+//!   result frames that preserve WebCrypto error names (`OperationError`,
+//!   `NotSupportedError`, `DataError`, `InvalidAccessError`) as `Error`
+//!   objects with `name` set (there is no engine `DOMException` class yet).
+//!
 //! # Known boundaries (documented, not bugs)
 //!
 //! * A *native-side* abort (a worker or other `AbortHandle` clone aborting
@@ -113,6 +132,11 @@
 //!   shuts down (which closes every pipe). An in-flight socket read cannot
 //!   be interrupted, so an abort errors the stream at once and the worker
 //!   discards its read when it returns.
+//! * `crypto.subtle` implements the `raw` key format only (no JWK/PKCS#8/
+//!   SPKI import/export) and no `deriveBits`/`deriveKey` (HKDF/PBKDF2/ECDH),
+//!   `wrapKey`/`unwrapKey`, RSA/ECDSA or Ed25519; those methods exist but
+//!   reject with `NotSupportedError`. AES-GCM accepts 12-byte IVs and 128-bit
+//!   tags only (`ring::aead` limits) and rejects AES-192 keys.
 //! * `fetch()` has no origin/CORS model (every response is type `basic`), no
 //!   proxy, cookie jar or HTTP cache; `brotli` decoding is compiled out
 //!   (only gzip is decoded); `redirect: 'manual'` returns the redirect
@@ -122,6 +146,7 @@
 #![warn(missing_docs)]
 
 mod abort;
+mod crypto;
 mod fetch;
 mod url;
 
