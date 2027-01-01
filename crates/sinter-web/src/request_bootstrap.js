@@ -1,24 +1,36 @@
 // Bootstrap for the `web` extension: Fetch Standard `Request`/`Response`.
 //
-// Pure JS on top of the URL, Headers and AbortSignal primitives installed by
-// the earlier bootstrap scripts. No native resources are added here. Bodies
-// are held as private byte arrays (`Uint8Array`): string and URLSearchParams
-// inputs are UTF-8 encoded on extraction, ArrayBuffer/TypedArray/DataView
-// inputs are copied, and network responses (fetch) fill the same slot with
-// the raw bytes delivered by `CompletionValue::Bytes`. Object state lives in
-// module-private WeakMaps; user code cannot forge or tamper with the guards,
-// headers or body through own properties.
+// Pure JS on top of the URL, Headers, AbortSignal and ReadableStream
+// primitives installed by the earlier bootstrap scripts. Bodies are either
+// private in-memory byte arrays (`Uint8Array`; string/URLSearchParams are
+// UTF-8 encoded on extraction, ArrayBuffer/TypedArray/DataView inputs are
+// copied) or `ReadableStream` objects:
+//
+//   * `extractBody` accepts string, URLSearchParams, ArrayBuffer,
+//     ArrayBufferView and `ReadableStream` (byte streams are rejected by the
+//     stream implementation itself);
+//   * `body` returns the body's `ReadableStream` (a byte body builds one
+//     lazily on first access); `bodyUsed` follows the stream's disturbed
+//     flag, so reading or cancelling through the stream marks the body used
+//     exactly like the `text()`/`json()`/`arrayBuffer()`/`bytes()` mixin;
+//   * network responses created by `fetch` get their streaming body from
+//     `fetch_bootstrap.js`; the whole-buffer consumers read the stream to
+//     completion and require every chunk to be a `Uint8Array`;
+//   * `clone()` copies byte bodies and tees stream bodies, so both copies
+//     stay independently readable.
+//
+// Object state lives in module-private WeakMaps; user code cannot forge or
+// tamper with the guards, headers or body through own properties.
 //
 // Documented boundaries (not bugs):
 //   * the runtime has no base URL yet, so relative request URLs throw a
 //     TypeError exactly like a failed absolute parse;
-//   * no Blob/FormData/ReadableStream bodies — `body` is not a stream, so the
-//     body mixin is the whole-buffer `text`/`json`/`arrayBuffer`/`bytes` set;
+//   * no `Blob`/`FormData` bodies; a `ReadableStream` request body needs
+//     `duplex: 'half'` and is buffered in memory before it crosses the
+//     native op boundary (no chunked upload);
 //   * a URLSearchParams body sets the form-urlencoded content type, a string
 //     body the text/plain one, both only when `content-type` is absent;
-//     byte bodies carry no automatic content type;
-//   * `Request.clone()` copies the body bytes without teeing a stream, so
-//     both copies stay independently readable.
+//     byte and stream bodies carry no automatic content type.
 (() => {
     'use strict';
 
@@ -282,28 +294,42 @@
         }
     }
 
-    // "extract a body" for the representations the runtime can carry today.
-    // Returns `{ bytes, type }` — the Fetch Standard's body carries its own
-    // MIME type — or null when there is no body. Byte sources are copied so a
-    // caller mutating its buffer cannot change the extracted body afterwards.
+    // "extract a body" for the representations the runtime can carry.
+    // Returns `{ bytes, stream, type }` — the Fetch Standard's body carries
+    // its own MIME type — or null when there is no body. Byte sources are
+    // copied so a caller mutating its buffer cannot change the extracted
+    // body afterwards; a ReadableStream is adopted as-is (it must be
+    // unlocked and undisturbed, checked by the caller/user through
+    // bodyIsUsed/locked before extraction where relevant).
     function extractBody(body) {
         if (body === undefined || body === null) {
             return null;
         }
+        if (body instanceof ReadableStream) {
+            if (internals.readableStreamLocked(body)) {
+                throw new TypeError('body: ReadableStream is locked');
+            }
+            if (internals.readableStreamDisturbed(body)) {
+                throw new TypeError('body: ReadableStream is disturbed');
+            }
+            return { bytes: null, stream: body, type: null };
+        }
         if (typeof body === 'string') {
             return {
                 bytes: encodeUtf8(body),
+                stream: null,
                 type: 'text/plain;charset=UTF-8',
             };
         }
         if (body instanceof URLSearchParams) {
             return {
                 bytes: encodeUtf8(body.toString()),
+                stream: null,
                 type: 'application/x-www-form-urlencoded;charset=UTF-8',
             };
         }
         if (body instanceof ArrayBuffer) {
-            return { bytes: new Uint8Array(body.slice(0)), type: null };
+            return { bytes: new Uint8Array(body.slice(0)), stream: null, type: null };
         }
         if (ArrayBuffer.isView(body)) {
             const view = new Uint8Array(
@@ -311,28 +337,126 @@
                 body.byteOffset,
                 body.byteLength,
             );
-            return { bytes: new Uint8Array(view), type: null };
+            return { bytes: new Uint8Array(view), stream: null, type: null };
         }
         throw new TypeError(
-            'unsupported body type: string, URLSearchParams, ArrayBuffer or ' +
-                'TypedArray/DataView only (no Blob/FormData/ReadableStream)',
+            'unsupported body type: string, URLSearchParams, ArrayBuffer, ' +
+                'TypedArray/DataView or ReadableStream (no Blob/FormData)',
+        );
+    }
+
+    // Whether a body counts as used: either the mixin consumed it, or its
+    // stream was disturbed (read from or cancelled) through a reader.
+    function bodyIsUsed(state) {
+        if (state.bodyUsed) {
+            return true;
+        }
+        return (
+            state.bodyStream !== null &&
+            internals.readableStreamDisturbed(state.bodyStream)
+        );
+    }
+
+    // Reads a ReadableStream to completion into one Uint8Array. Rejects
+    // with a TypeError when a chunk is not a Uint8Array, or with the stream's
+    // stored error. An optional AbortSignal cancels the stream with the
+    // signal's reason when it aborts.
+    function readAllBytes(stream, signal) {
+        let reader;
+        try {
+            reader = stream.getReader();
+        } catch (error) {
+            return Promise.reject(error);
+        }
+        if (signal !== undefined && signal.aborted) {
+            try {
+                reader.releaseLock();
+            } catch (error) {
+                // ignore
+            }
+            return Promise.reject(signal.reason);
+        }
+        const chunks = [];
+        let total = 0;
+        let abortHook = null;
+        function cleanup() {
+            if (abortHook !== null) {
+                signal.removeEventListener('abort', abortHook);
+                abortHook = null;
+            }
+            try {
+                reader.releaseLock();
+            } catch (error) {
+                // ignore
+            }
+        }
+        if (signal !== undefined) {
+            abortHook = () => {
+                reader.cancel(signal.reason).then(
+                    () => {},
+                    () => {},
+                );
+            };
+            signal.addEventListener('abort', abortHook, { once: true });
+        }
+        function step() {
+            return reader.read().then((result) => {
+                if (signal !== undefined && signal.aborted) {
+                    throw signal.reason;
+                }
+                if (result.done) {
+                    cleanup();
+                    const out = new Uint8Array(total);
+                    let offset = 0;
+                    for (const chunk of chunks) {
+                        for (let i = 0; i < chunk.byteLength; i += 1) {
+                            out[offset + i] = chunk[i];
+                        }
+                        offset += chunk.byteLength;
+                    }
+                    return out;
+                }
+                const chunk = result.value;
+                if (!(chunk instanceof Uint8Array)) {
+                    try {
+                        reader.cancel();
+                    } catch (error) {
+                        // ignore
+                    }
+                    throw new TypeError('Received non-Uint8Array chunk');
+                }
+                chunks.push(chunk);
+                total += chunk.byteLength;
+                return step();
+            });
+        }
+        return step().then(
+            (bytes) => bytes,
+            (error) => {
+                cleanup();
+                throw error;
+            },
         );
     }
 
     // Body mixin consumption, shared by Request and Response states. A null
     // body is not "disturbed": consuming it resolves with empty bytes and
     // leaves bodyUsed false, matching the Fetch Standard's bodyUsed getter
-    // (true only for a non-null disturbed body). The resolved buffer is a
+    // (true only for a non-null disturbed body). Byte bodies resolve with a
+    // copy; stream bodies are read to completion. The resolved buffer is a
     // copy, so callers can mutate it freely.
     function consumeBytes(state) {
-        if (state.bodyBytes === null) {
+        if (state.bodyBytes === null && state.bodyStream === null) {
             return Promise.resolve(new Uint8Array(0));
         }
-        if (state.bodyUsed) {
+        if (bodyIsUsed(state)) {
             return Promise.reject(new TypeError('Body has already been consumed'));
         }
         state.bodyUsed = true;
-        return Promise.resolve(state.bodyBytes.slice());
+        if (state.bodyBytes !== null) {
+            return Promise.resolve(state.bodyBytes.slice());
+        }
+        return readAllBytes(state.bodyStream);
     }
 
     function consumeText(state) {
@@ -345,6 +469,39 @@
 
     function consumeArrayBuffer(state) {
         return consumeBytes(state).then((bytes) => bytes.buffer);
+    }
+
+    // Returns the body's ReadableStream, building a byte-backed stream on
+    // first access for bodies that were extracted from bytes. The bytes are
+    // moved into the stream so there is exactly one source of truth; a
+    // consumed byte body yields an already-disturbed closed stream.
+    function ensureBodyStream(state) {
+        if (state.bodyStream !== null) {
+            return state.bodyStream;
+        }
+        if (state.bodyBytes === null) {
+            return null;
+        }
+        let stream;
+        if (state.bodyUsed) {
+            stream = new ReadableStream({
+                start(controller) {
+                    controller.close();
+                },
+            });
+            internals.markStreamDisturbed(stream);
+        } else {
+            const bytes = state.bodyBytes;
+            stream = new ReadableStream({
+                start(controller) {
+                    controller.enqueue(bytes.slice());
+                    controller.close();
+                },
+            });
+        }
+        state.bodyBytes = null;
+        state.bodyStream = stream;
+        return stream;
     }
 
     // "reason-phrase" token: HTAB, SP..VCHAR, obs-text (0x80..0xFF).
@@ -517,27 +674,59 @@
 
         // Body: init.body replaces the input body; otherwise a base body is
         // copied (its MIME type is NOT re-applied as a default content type;
-        // it only survives when the headers themselves are copied).
+        // it only survives when the headers themselves are copied). A
+        // ReadableStream body requires duplex: 'half'; copying a stream body
+        // tees it so both Requests stay independently readable.
         const bodyOption = options.body;
+        const duplexOption = options.duplex;
+        if (duplexOption !== undefined) {
+            const duplexText = usv(duplexOption);
+            if (duplexText !== 'half') {
+                throw new TypeError(
+                    "Request: invalid duplex: '" + duplexText + "'",
+                );
+            }
+        }
         const hasInitBody = bodyOption !== undefined && bodyOption !== null;
-        const baseHasBody = base !== null && baseState.bodyBytes !== null;
+        const baseHasBody =
+            base !== null &&
+            (baseState.bodyBytes !== null || baseState.bodyStream !== null);
         if ((hasInitBody || baseHasBody) && (method === 'GET' || method === 'HEAD')) {
             throw new TypeError('Request: ' + method + ' requests cannot have a body');
         }
         let bodyBytes = null;
+        let bodyStream = null;
         if (hasInitBody) {
+            if (
+                duplexOption === undefined &&
+                bodyOption instanceof ReadableStream
+            ) {
+                throw new TypeError(
+                    'RequestInit: duplex option is required when sending a body',
+                );
+            }
             const extracted = extractBody(bodyOption);
             bodyBytes = extracted.bytes;
+            bodyStream = extracted.stream;
             if (extracted.type !== null) {
                 setDefaultContentType(headers, extracted.type);
             }
         } else if (baseHasBody) {
-            if (baseState.bodyUsed) {
+            if (bodyIsUsed(baseState)) {
                 throw new TypeError(
                     'Request: the input Request body has already been used',
                 );
             }
-            bodyBytes = baseState.bodyBytes;
+            if (baseState.bodyStream !== null) {
+                if (internals.readableStreamLocked(baseState.bodyStream)) {
+                    throw new TypeError('Request: the input Request body is locked');
+                }
+                const branches = baseState.bodyStream.tee();
+                baseState.bodyStream = branches[0];
+                bodyStream = branches[1];
+            } else {
+                bodyBytes = baseState.bodyBytes;
+            }
             if (disturbBase) {
                 baseState.bodyUsed = true;
             }
@@ -570,6 +759,7 @@
             headers,
             signal,
             bodyBytes,
+            bodyStream,
             bodyUsed: false,
             redirect,
             mode,
@@ -599,19 +789,26 @@
         get referrerPolicy() { return requestStateOf(this).referrerPolicy; }
         get integrity() { return requestStateOf(this).integrity; }
         get keepalive() { return requestStateOf(this).keepalive; }
-        get bodyUsed() { return requestStateOf(this).bodyUsed; }
+        get body() { return ensureBodyStream(requestStateOf(this)); }
+        get bodyUsed() { return bodyIsUsed(requestStateOf(this)); }
 
         text() { return consumeText(requestStateOf(this)); }
         json() { return consumeJson(requestStateOf(this)); }
         arrayBuffer() { return consumeArrayBuffer(requestStateOf(this)); }
         bytes() { return consumeBytes(requestStateOf(this)); }
 
-        // Cloning copies the body (not shared), so both the original and the
-        // clone stay readable; the original is not disturbed.
+        // Cloning copies the body (or tees a stream), so both the original
+        // and the clone stay readable; the original is not disturbed.
         clone() {
             const state = requestStateOf(this);
-            if (state.bodyUsed) {
+            if (bodyIsUsed(state)) {
                 throw new TypeError('Request: the body has already been used');
+            }
+            if (
+                state.bodyStream !== null &&
+                internals.readableStreamLocked(state.bodyStream)
+            ) {
+                throw new TypeError('Request: the body is locked');
             }
             const copy = Object.create(Request.prototype);
             requestState.set(copy, buildRequestState(this, undefined, false));
@@ -648,8 +845,12 @@
         }
         const extracted = extractBody(body);
         const bodyBytes = extracted === null ? null : extracted.bytes;
+        const bodyStream = extracted === null ? null : extracted.stream;
         const bodyType = extracted === null ? null : extracted.type;
-        if (bodyBytes !== null && NULL_BODY_STATUSES.has(status)) {
+        if (
+            (bodyBytes !== null || bodyStream !== null) &&
+            NULL_BODY_STATUSES.has(status)
+        ) {
             throw new TypeError(
                 'Response: status ' + status + ' cannot have a body',
             );
@@ -662,6 +863,7 @@
             statusText,
             headers,
             bodyBytes,
+            bodyStream,
             bodyUsed: false,
             type: 'default',
             url: '',
@@ -681,7 +883,8 @@
             return status >= 200 && status <= 299;
         }
         get headers() { return responseStateOf(this).headers; }
-        get bodyUsed() { return responseStateOf(this).bodyUsed; }
+        get body() { return ensureBodyStream(responseStateOf(this)); }
+        get bodyUsed() { return bodyIsUsed(responseStateOf(this)); }
         get type() { return responseStateOf(this).type; }
         get url() { return responseStateOf(this).url; }
         get redirected() { return responseStateOf(this).redirected; }
@@ -693,8 +896,20 @@
 
         clone() {
             const state = responseStateOf(this);
-            if (state.bodyUsed) {
+            if (bodyIsUsed(state)) {
                 throw new TypeError('Response: the body has already been used');
+            }
+            let bodyBytes = null;
+            let bodyStream = null;
+            if (state.bodyStream !== null) {
+                if (internals.readableStreamLocked(state.bodyStream)) {
+                    throw new TypeError('Response: the body is locked');
+                }
+                const branches = state.bodyStream.tee();
+                state.bodyStream = branches[0];
+                bodyStream = branches[1];
+            } else if (state.bodyBytes !== null) {
+                bodyBytes = state.bodyBytes;
             }
             // Built through Object.create because a network-error response has
             // status 0, which the public constructor rightly rejects.
@@ -706,7 +921,8 @@
                     internals.guardOf(state.headers),
                     state.headers,
                 ),
-                bodyBytes: state.bodyBytes,
+                bodyBytes,
+                bodyStream,
                 bodyUsed: false,
                 type: state.type,
                 url: state.url,
@@ -723,6 +939,7 @@
                 statusText: '',
                 headers: internals.createHeaders('immutable'),
                 bodyBytes: null,
+                bodyStream: null,
                 bodyUsed: false,
                 type: 'error',
                 url: '',
@@ -788,7 +1005,9 @@
     // into the plain record the native side consumes, reusing the guard-aware
     // header serialization instead of a second normalization path. The body
     // crosses the op boundary as a Latin-1 wire string (one char per byte) or
-    // null when the request has no body.
+    // null when the request has no byte body; a stream body is handed over as
+    // the ReadableStream object and buffered by the fetch wrapper before the
+    // op call.
     globalThis.web.__requestForFetch = (request) => {
         if (!(request instanceof Request)) {
             throw new TypeError('web.__requestForFetch expects a Request');
@@ -799,6 +1018,8 @@
             method: state.method,
             headers: internals.headersSorted(state.headers),
             body: state.bodyBytes === null ? null : bytesToWire(state.bodyBytes),
+            bodyStream: state.bodyStream,
+            bodyUsed: bodyIsUsed(state),
             signal: state.signal,
             redirect: state.redirect,
             mode: state.mode,
@@ -814,8 +1035,9 @@
     // Bridges used by fetch_bootstrap.js: build a network Response from the
     // decoded native frame, and encode request bodies into the same Latin-1
     // wire form. Response headers are immutable (the Fetch Standard's "fetch
-    // response" head has an immutable guard), and the body bytes are the ones
-    // decoded from the response (never a JS string).
+    // response" head has an immutable guard). A network response body is the
+    // ReadableStream built by the fetch wrapper around the native body
+    // stream; a null-body response passes neither bodyBytes nor bodyStream.
     internals.createFetchResponse = (record) => {
         const headers = internals.createHeaders('immutable');
         for (const [name, value] of record.headers) {
@@ -826,7 +1048,10 @@
             status: record.status,
             statusText: record.statusText,
             headers,
-            bodyBytes: record.bodyBytes,
+            bodyBytes:
+                record.bodyBytes === undefined ? null : record.bodyBytes,
+            bodyStream:
+                record.bodyStream === undefined ? null : record.bodyStream,
             bodyUsed: false,
             type: 'basic',
             url: record.url,
@@ -836,4 +1061,5 @@
     };
     internals.decodeUtf8 = decodeUtf8;
     internals.bytesToWire = bytesToWire;
+    internals.readAllBytes = readAllBytes;
 })();

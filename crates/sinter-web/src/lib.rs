@@ -6,7 +6,7 @@
 //! resource drop ordering. Node/Bun compatibility experiments belong to the
 //! separate `sinter-node-lite` crate, not here.
 //!
-//! # Implemented today (Week 4 Steps 1, 2a, 2b and 2c)
+//! # Implemented today (Week 4 Steps 1, 2a, 2b, 2c and 2d)
 //!
 //! [`WebExtension`] installs a JS-visible [`AbortController`]/`AbortSignal`
 //! wired to the core [`sinter_core::AbortHandle`] primitive:
@@ -58,6 +58,34 @@
 //!   of credential-bearing or non-http(s) targets, a 64 MiB body cap, and
 //!   cooperative abort through the request's `AbortHandle`.
 //!
+//! Step 2d adds the `ReadableStream` body model and streaming network bodies:
+//!
+//! * `streams_bootstrap.js` implements the default-source subset of WHATWG
+//!   `ReadableStream`: `start`/`pull`/`cancel` sources, `ReadableStreamDefaultController`
+//!   (`enqueue`/`close`/`error`/`desiredSize`), `ReadableStreamDefaultReader`
+//!   (`read`/`cancel`/`releaseLock`/`closed`), `getReader()`, `locked`,
+//!   `cancel()`, `tee()` and async iteration (when `Symbol.asyncIterator`
+//!   exists); `start`/`pull` scheduling follows the `ShouldCallPull` /
+//!   `desiredSize` queue accounting so sources see backpressure;
+//! * `Request`/`Response` bodies are now "bytes or stream". A byte body is
+//!   exposed lazily as a closed `ReadableStream` by the `body` getter; a
+//!   stream body is accepted directly (requests require `duplex: 'half'` and
+//!   an unlocked, undisturbed stream), `clone()` tees stream bodies (byte
+//!   bodies keep sharing their bytes), and `bodyUsed` also turns true once a
+//!   reader has disturbed the stream;
+//! * `fetch()` responses arrive as a `ReadableStream`: `op_fetch` resolves
+//!   with header metadata plus a `bodyStream` id, and the body bytes move
+//!   through a native `BodyPipe` (see `fetch.rs`) fed by a worker thread in
+//!   32 KiB reads. `op_body_read` resolves one frame per read
+//!   (`chunk`/`EOF`/`error`) through a cancellable pending promise,
+//!   `op_body_close` drops the pipe and wakes the worker. The pipe buffers
+//!   up to a 256 KiB high-water mark before the worker blocks on a condvar,
+//!   so an unconsumed response applies TCP backpressure instead of growing
+//!   without bound; an in-flight abort errors the stream with `signal.reason`;
+//! * request stream bodies are buffered in JS (`internals.readAllBytes`)
+//!   before `op_fetch` is called, so uploads remain whole-body while the
+//!   public `body`/`bodyUsed` semantics stay stream-shaped.
+//!
 //! # Known boundaries (documented, not bugs)
 //!
 //! * A *native-side* abort (a worker or other `AbortHandle` clone aborting
@@ -70,16 +98,26 @@
 //!   as the default `AbortError` when re-thrown via `throwIfAborted()`.
 //! * There is no base URL in the runtime yet, so `new Request(relative)` fails
 //!   with the same `TypeError` as an unparseable absolute URL.
-//! * Bodies are in-memory byte arrays, not streams: no `Blob`/`FormData`/
-//!   `ReadableStream` bodies and no `body` getter — the body mixin is the
-//!   whole-buffer `text()`/`json()`/`arrayBuffer()`/`bytes()` set.
+//! * `ReadableStream` covers the default-source subset only: no byte
+//!   streams (`type: 'bytes'`, `getReader({ mode: 'byob' })`),
+//!   `pipeTo`/`pipeThrough`, or `TransformStream`; `tee()` triggers one
+//!   source read per branch read and clones only `Uint8Array`/`ArrayBuffer`
+//!   chunks (other chunk values are shared between branches).
+//! * Request stream bodies are buffered in memory before sending (no
+//!   chunked upload), and a streamed request body gets no automatic
+//!   `content-type`. `RequestInit.duplex` only accepts `'half'`; `'full'`
+//!   or absent values are rejected with `TypeError`. `Blob`/`FormData` bodies
+//!   are still unsupported.
+//! * An unconsumed streaming response keeps its worker parked at the pipe's
+//!   high-water mark until the body is cancelled/consumed or the runtime
+//!   shuts down (which closes every pipe). An in-flight socket read cannot
+//!   be interrupted, so an abort errors the stream at once and the worker
+//!   discards its read when it returns.
 //! * `fetch()` has no origin/CORS model (every response is type `basic`), no
 //!   proxy, cookie jar or HTTP cache; `brotli` decoding is compiled out
 //!   (only gzip is decoded); `redirect: 'manual'` returns the redirect
 //!   response itself (Node's behaviour) instead of an opaque-redirect
-//!   filtered response; an in-flight ureq socket read cannot be interrupted,
-//!   so abort settles the JS promise at once and the worker discards its
-//!   result when the read returns.
+//!   filtered response.
 
 #![warn(missing_docs)]
 

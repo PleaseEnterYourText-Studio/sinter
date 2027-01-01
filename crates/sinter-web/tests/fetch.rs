@@ -8,7 +8,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -67,8 +67,9 @@ impl RecordedRequest {
     }
 }
 
-/// A request handler: reads a request and returns raw HTTP response bytes.
-type Handler = dyn Fn(&RecordedRequest) -> Vec<u8> + Send + Sync;
+/// A streaming request handler: reads a request and writes directly to the
+/// socket, so tests can flush partial responses and wait on gates.
+type RawHandler = dyn Fn(&RecordedRequest, &mut TcpStream) + Send + Sync;
 
 struct TestServer {
     addr: SocketAddr,
@@ -79,12 +80,24 @@ struct TestServer {
 
 impl TestServer {
     fn start(handler: impl Fn(&RecordedRequest) -> Vec<u8> + Send + Sync + 'static) -> Self {
+        Self::start_raw(move |request, stream| {
+            let response = handler(request);
+            if !response.is_empty() {
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        })
+    }
+
+    fn start_raw(
+        handler: impl Fn(&RecordedRequest, &mut TcpStream) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let addr = listener.local_addr().expect("server addr");
         listener.set_nonblocking(true).expect("nonblocking");
         let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let handler: Arc<Handler> = Arc::new(handler);
+        let handler: Arc<RawHandler> = Arc::new(handler);
         let stop_thread = stop.clone();
         let requests_thread = requests.clone();
         let handle = thread::spawn(move || {
@@ -102,11 +115,8 @@ impl TestServer {
                                     .lock()
                                     .expect("requests lock")
                                     .push(request.clone());
-                                let response = connection_handler(&request);
-                                if !response.is_empty() {
-                                    let _ = stream.write_all(&response);
-                                    let _ = stream.flush();
-                                }
+                                connection_handler(&request, &mut stream);
+                                let _ = stream.flush();
                             }
                         });
                     }
@@ -231,6 +241,34 @@ fn redirect(status: u16, location: &str) -> Vec<u8> {
     let mut out = format!("HTTP/1.1 {status} Redirect\r\nlocation: {location}\r\n");
     out.push_str("content-length: 0\r\nconnection: close\r\n\r\n");
     out.into_bytes()
+}
+
+// --------------------------------------------------- streaming servers -----
+
+/// A one-shot gate: the server handler blocks until the test opens it.
+type Gate = Arc<(Mutex<bool>, Condvar)>;
+
+fn gate() -> Gate {
+    Arc::new((Mutex::new(false), Condvar::new()))
+}
+
+fn wait_gate(gate: &Gate) {
+    let (lock, condvar) = &**gate;
+    let mut open = lock.lock().expect("gate lock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !*open {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (guard, _) = condvar.wait_timeout(open, remaining).expect("gate wait");
+        open = guard;
+    }
+}
+
+fn open_gate(gate: &Gate) {
+    let (lock, condvar) = &**gate;
+    *lock.lock().expect("gate lock") = true;
+    condvar.notify_all();
 }
 
 // ------------------------------------------------------------- tests ------
@@ -1080,4 +1118,454 @@ fn fetch_accepts_a_request_object_and_disturbs_its_body() {
     poll_until(&mut core, "out.text !== undefined", Duration::from_secs(5));
     assert_eq!(eval_string(&mut core, "out.text"), "POST:from-request");
     assert_eq!(eval_string(&mut core, "out.bodyUsed"), "true");
+}
+
+// ------------------------------------------- Step 2d: streaming bodies ------
+
+#[test]
+fn fetch_streams_body_chunks_incrementally_and_releases_the_pipe() {
+    let gate = gate();
+    let server_gate = gate.clone();
+    let server = TestServer::start_raw(move |request, stream| {
+        if request.target != "/stream" {
+            let _ = stream.write_all(&response(404, "Not Found", &[], b""));
+            return;
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 10\r\nconnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        let _ = stream.write_all(b"hello");
+        let _ = stream.flush();
+        wait_gate(&server_gate);
+        let _ = stream.write_all(b"world");
+        let _ = stream.flush();
+    });
+    let url = server.url("/stream");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            function textOf(bytes) {{
+                let text = '';
+                for (let i = 0; i < bytes.length; i += 1) {{
+                    text += String.fromCharCode(bytes[i]);
+                }}
+                return text;
+            }}
+            fetch('{url}').then(
+                (r) => {{
+                    out.isStream = r.body instanceof ReadableStream;
+                    out.usedBefore = r.bodyUsed;
+                    globalThis.reader = r.body.getReader();
+                    return reader.read().then((first) => {{
+                        out.first = textOf(first.value);
+                        out.firstLength = first.value.length;
+                        out.firstDone = first.done;
+                        out.usedAfterFirst = r.bodyUsed;
+                        out.phase1 = true;
+                    }});
+                }},
+                (error) => {{ out.error = error.name + ':' + error.message; out.phase1 = true; }},
+            );
+            "#
+        ),
+    );
+    // The first chunk must arrive while the server is still blocked before
+    // writing the second: this proves the body is streamed, not buffered.
+    poll_until(&mut core, "out.phase1 === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.isStream"), "true");
+    assert_eq!(eval_string(&mut core, "out.usedBefore"), "false");
+    assert_eq!(eval_string(&mut core, "out.first"), "hello");
+    assert_eq!(eval_string(&mut core, "out.firstLength"), "5");
+    assert_eq!(eval_string(&mut core, "out.firstDone"), "false");
+    assert_eq!(eval_string(&mut core, "out.usedAfterFirst"), "true");
+    assert_eq!(
+        eval_string(&mut core, "web.__bodyStreamCount()"),
+        "1",
+        "the body pipe stays open between chunks"
+    );
+
+    open_gate(&gate);
+    eval(
+        &mut core,
+        r#"
+        reader.read().then((second) => {
+            out.second = textOf(second.value);
+            out.secondDone = second.done;
+            return reader.read();
+        }).then((third) => {
+            out.thirdDone = third.done;
+            out.bodyValue = String(third.value);
+            out.done = true;
+        });
+        "#,
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.second"), "world");
+    assert_eq!(eval_string(&mut core, "out.secondDone"), "false");
+    assert_eq!(eval_string(&mut core, "out.thirdDone"), "true");
+    assert_eq!(eval_string(&mut core, "out.bodyValue"), "undefined");
+    assert_eq!(eval_string(&mut core, "web.__bodyStreamCount()"), "0");
+}
+
+#[test]
+fn fetch_streams_large_bodies_across_multiple_chunks() {
+    const LEN: usize = 100_000;
+    let payload: Vec<u8> = (0..LEN).map(|index| (index % 251) as u8).collect();
+    let expected_sum: u64 = payload.iter().map(|byte| u64::from(*byte)).sum();
+    let server = TestServer::start(move |_| response(200, "OK", &[], &payload));
+    let url = server.url("/large");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{url}').then((r) => {{
+                const reader = r.body.getReader();
+                function pump() {{
+                    return reader.read().then((result) => {{
+                        if (result.done) {{
+                            out.done = true;
+                            return;
+                        }}
+                        const value = result.value;
+                        out.chunks = (out.chunks || 0) + 1;
+                        out.total = (out.total || 0) + value.length;
+                        let sum = out.sum || 0;
+                        for (let i = 0; i < value.length; i += 1) {{
+                            sum += value[i];
+                        }}
+                        out.sum = sum;
+                        out.first = out.chunks === 1 ? value[0] : out.first;
+                        out.last = value[value.length - 1];
+                        return pump();
+                    }});
+                }}
+                return pump();
+            }}, (error) => {{ out.error = error.name + ':' + error.message; out.done = true; }});
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(10));
+    assert_eq!(
+        eval_string(&mut core, "out.error || ''"),
+        "",
+        "no error expected"
+    );
+    assert_eq!(eval_string(&mut core, "out.total"), LEN.to_string());
+    assert_eq!(eval_string(&mut core, "out.sum"), expected_sum.to_string());
+    assert_eq!(eval_string(&mut core, "out.first"), "0");
+    assert_eq!(
+        eval_string(&mut core, "out.last"),
+        ((LEN - 1) % 251).to_string()
+    );
+    let chunks: usize = eval_string(&mut core, "out.chunks")
+        .parse()
+        .expect("chunk count");
+    assert!(
+        chunks >= 3,
+        "expected the body to be split across socket reads, got {chunks} chunks"
+    );
+    assert_eq!(eval_string(&mut core, "web.__bodyStreamCount()"), "0");
+}
+
+#[test]
+fn fetch_stream_cancel_releases_the_pipe_and_stops_the_worker() {
+    let server = TestServer::start_raw(|request, stream| {
+        if request.target != "/endless" {
+            let _ = stream.write_all(&response(404, "Not Found", &[], b""));
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4000000\r\nconnection: close\r\n\r\n");
+        let _ = stream.flush();
+        let block = vec![b'x'; 64 * 1024];
+        let mut written = 0usize;
+        while written < 4_000_000 {
+            if stream.write_all(&block).is_err() {
+                return;
+            }
+            written += block.len();
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let url = server.url("/endless");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{url}').then((r) => {{
+                const reader = r.body.getReader();
+                return reader.read().then((first) => {{
+                    out.firstDone = first.done;
+                    out.firstLength = first.value.length;
+                    return reader.cancel('enough');
+                }}).then((value) => {{
+                    out.cancelValue = String(value);
+                    out.used = r.bodyUsed;
+                    return reader.read();
+                }}).then((after) => {{
+                    out.afterDone = after.done;
+                    out.done = true;
+                }});
+            }}, (error) => {{ out.error = error.name + ':' + error.message; out.done = true; }});
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.error || ''"), "");
+    assert_eq!(eval_string(&mut core, "out.firstDone"), "false");
+    assert!(
+        eval_string(&mut core, "out.firstLength")
+            .parse::<usize>()
+            .expect("len")
+            > 0,
+        "first chunk should carry data"
+    );
+    assert_eq!(eval_string(&mut core, "out.cancelValue"), "undefined");
+    assert_eq!(eval_string(&mut core, "out.used"), "true");
+    assert_eq!(eval_string(&mut core, "out.afterDone"), "true");
+    assert_eq!(eval_string(&mut core, "web.__bodyStreamCount()"), "0");
+}
+
+#[test]
+fn fetch_abort_after_headers_errors_the_body_stream_with_the_reason() {
+    let gate = gate();
+    let server_gate = gate.clone();
+    let server = TestServer::start_raw(move |request, stream| match request.target.as_str() {
+        "/slow" => {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\n");
+            let _ = stream.flush();
+            let _ = stream.write_all(b"hello");
+            let _ = stream.flush();
+            wait_gate(&server_gate);
+            let _ = stream.write_all(b" world");
+            let _ = stream.flush();
+        }
+        _ => {
+            let _ = stream.write_all(&response(200, "OK", &[], b"later"));
+        }
+    });
+    let slow = server.url("/slow");
+    let quick = server.url("/quick");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            globalThis.c1 = new AbortController();
+            fetch('{slow}', {{ signal: c1.signal }}).then((r) => {{
+                globalThis.resp1 = r;
+                globalThis.reader1 = r.body.getReader();
+                return reader1.read().then((first) => {{
+                    let text = '';
+                    for (let i = 0; i < first.value.length; i += 1) {{
+                        text += String.fromCharCode(first.value[i]);
+                    }}
+                    out.beforeAbort = text;
+                    out.phase1 = true;
+                }});
+            }}, (error) => {{ out.fetch1Error = error.name + ':' + error.message; out.phase1 = true; }});
+            globalThis.c2 = new AbortController();
+            fetch('{quick}', {{ signal: c2.signal }}).then((r) => {{
+                globalThis.resp2 = r;
+                out.phase2 = true;
+            }}, (error) => {{ out.fetch2Error = error.name + ':' + error.message; out.phase2 = true; }});
+            "#,
+            slow = slow,
+            quick = quick
+        ),
+    );
+    poll_until(&mut core, "out.phase1 === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.beforeAbort"), "hello");
+    // Abort while the stream is waiting for the next chunk: the pending and
+    // future reads reject with the signal's reason and the pipe is closed.
+    eval(
+        &mut core,
+        r#"
+        c1.abort('mid-body');
+        out.countAfterAbort = web.__bodyStreamCount();
+        reader1.read().then(
+            () => { out.afterAbort = 'resolved'; },
+            (error) => { out.afterAbort = 'rejected:' + error; },
+        );
+        "#,
+    );
+    assert_eq!(
+        eval_string(&mut core, "out.afterAbort"),
+        "rejected:mid-body"
+    );
+    assert_eq!(eval_string(&mut core, "out.countAfterAbort"), "1"); // the second (quick) response pipe is still open
+
+    // Second request: headers arrived, body untouched. Aborting before any
+    // read still errors the body when it is consumed.
+    poll_until(&mut core, "out.phase2 === true", Duration::from_secs(5));
+    eval(
+        &mut core,
+        r#"
+        c2.abort('before-read');
+        resp2.text().then(
+            () => { out.secondText = 'resolved'; },
+            (error) => { out.secondText = 'rejected:' + error; },
+        );
+        "#,
+    );
+    assert_eq!(
+        eval_string(&mut core, "out.secondText"),
+        "rejected:before-read"
+    );
+    assert_eq!(eval_string(&mut core, "web.__bodyStreamCount()"), "0");
+    open_gate(&gate);
+}
+
+#[test]
+fn fetch_stream_body_mid_stream_failure_rejects_the_consumer() {
+    let server = TestServer::start_raw(|request, stream| {
+        if request.target != "/truncated" {
+            let _ = stream.write_all(&response(404, "Not Found", &[], b""));
+            return;
+        }
+        // Promise 10 bytes but close after 5: the socket ends mid-body.
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nhello");
+        let _ = stream.flush();
+    });
+    let url = server.url("/truncated");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{url}').then(
+                (r) => r.text().then(
+                    (text) => {{ out.text = text; out.done = true; }},
+                    (error) => {{ out.body = error.name + ':' + error.message; out.done = true; }},
+                ),
+                (error) => {{ out.fetch = error.name + ':' + error.message; out.done = true; }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(
+        eval_string(&mut core, "out.fetch || ''"),
+        "",
+        "the response headers should resolve first"
+    );
+    let body_error = eval_string(&mut core, "out.body || ''");
+    assert!(
+        body_error.starts_with("TypeError:fetch failed:"),
+        "expected a body read error, got {body_error:?} (text={})",
+        eval_string(&mut core, "out.text || ''")
+    );
+    assert_eq!(eval_string(&mut core, "web.__bodyStreamCount()"), "0");
+}
+
+#[test]
+fn fetch_request_stream_bodies_are_buffered_and_sent() {
+    let server = TestServer::start(|request| {
+        let body = String::from_utf8_lossy(&request.body);
+        let text = format!(
+            "{}|{}|{}",
+            request.method,
+            request.header("content-type").unwrap_or("none"),
+            body
+        );
+        response(200, "OK", &[], text.as_bytes())
+    });
+    let url = server.url("/echo");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            globalThis.remaining = 2;
+            const body = new ReadableStream({{
+                start(c) {{
+                    c.enqueue(new Uint8Array([104, 105]));
+                    c.enqueue(new Uint8Array([33]));
+                    c.close();
+                }},
+            }});
+            globalThis.req = new Request('{url}', {{ method: 'POST', body, duplex: 'half' }});
+            fetch(req).then(
+                (r) => r.text().then((text) => {{
+                    out.stream = text;
+                    out.streamUsed = req.bodyUsed;
+                    remaining -= 1;
+                }}),
+                (error) => {{ out.stream = 'err:' + error.name + ':' + error.message; remaining -= 1; }},
+            );
+            globalThis.lazy = new Request('{url}', {{ method: 'POST', body: 'from-lazy' }});
+            lazy.body;
+            fetch(lazy).then(
+                (r) => r.text().then((text) => {{
+                    out.lazy = text;
+                    out.lazyUsed = lazy.bodyUsed;
+                    remaining -= 1;
+                }}),
+                (error) => {{ out.lazy = 'err:' + error.name + ':' + error.message; remaining -= 1; }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "remaining === 0", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.stream"), "POST|none|hi!");
+    assert_eq!(eval_string(&mut core, "out.streamUsed"), "true");
+    assert_eq!(
+        eval_string(&mut core, "out.lazy"),
+        "POST|text/plain;charset=UTF-8|from-lazy"
+    );
+    assert_eq!(eval_string(&mut core, "out.lazyUsed"), "true");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().any(|r| r.body == b"hi!"));
+    assert!(requests.iter().any(|r| r.body == b"from-lazy"));
+}
+
+#[test]
+fn fetch_cloned_response_tees_the_network_body_stream() {
+    let server = TestServer::start(|_| response(200, "OK", &[], b"stream-body"));
+    let url = server.url("/body");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{url}').then((r) => {{
+                const copy = r.clone();
+                out.distinct = r.body !== copy.body;
+                out.used = r.bodyUsed + ',' + copy.bodyUsed;
+                return Promise.all([r.text(), copy.text()]).then((texts) => {{
+                    out.texts = texts.join('|');
+                    out.usedAfter = r.bodyUsed + ',' + copy.bodyUsed;
+                    out.done = true;
+                }});
+            }}, (error) => {{ out.error = error.name + ':' + error.message; out.done = true; }});
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.error || ''"), "");
+    assert_eq!(eval_string(&mut core, "out.distinct"), "true");
+    assert_eq!(eval_string(&mut core, "out.used"), "false,false");
+    assert_eq!(
+        eval_string(&mut core, "out.texts"),
+        "stream-body|stream-body"
+    );
+    assert_eq!(eval_string(&mut core, "out.usedAfter"), "true,true");
+    assert_eq!(eval_string(&mut core, "web.__bodyStreamCount()"), "0");
+    assert_eq!(server.requests().len(), 1);
 }

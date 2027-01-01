@@ -38,11 +38,14 @@ pub const LAST_DEFERRED_PROMISE_ID: &str = "web.last_deferred_promise_id";
 
 /// Bootstrap scripts, concatenated at compile time. Order matters: the
 /// abort bootstrap installs the `web` namespace that the later scripts
-/// extend, `URL`/`URLSearchParams` plus `Headers` must exist before the
-/// request bootstrap builds `Request`/`Response` on top of them, and the
-/// fetch bootstrap needs `Request`/`Response` plus the shared internals.
+/// extend, `ReadableStream` must exist before `Request`/`Response` accept
+/// stream bodies and build lazy body streams on `body`, `URL`/
+/// `URLSearchParams` plus `Headers` must exist before the request bootstrap
+/// builds `Request`/`Response` on top of them, and the fetch bootstrap needs
+/// `Request`/`Response`, `ReadableStream` and the shared internals.
 const BOOTSTRAP: &str = concat!(
     include_str!("abort_bootstrap.js"),
+    include_str!("streams_bootstrap.js"),
     include_str!("url_bootstrap.js"),
     include_str!("headers_bootstrap.js"),
     include_str!("request_bootstrap.js"),

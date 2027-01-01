@@ -1,31 +1,45 @@
 // Bootstrap for the `web` extension: the global `fetch(input, init)`.
 //
-// Pure JS on top of the `Request`/`Response` bootstrap and the asynchronous
-// `op_fetch` native op. `fetch()` builds a `Request` (so method, headers,
-// body and signal validation is shared with `new Request()`), hands the
-// validated record to the native side, and decodes the response frame.
+// Pure JS on top of the `Request`/`Response`/`ReadableStream` bootstrap and
+// the asynchronous native ops in `fetch.rs`:
 //
-// One dedicated `AbortHandle` resource is allocated per `fetch()` call
-// (`op_new_abort_controller`): the request's own `AbortSignal` is bridged to
-// it with an `'abort'` listener, and the rid is closed (`op_close_resource`)
-// as soon as the fetch settles — abort, success or failure. The promise
-// returned by `fetch()` rejects with `signal.reason` (the Fetch Standard),
-// while the native pending promise reaped by `poll_event_loop` is ignored
-// once the JS promise has settled.
+//   * `op_fetch` performs the HTTP exchange (redirects included) and resolves
+//     with the response metadata frame: a 4-byte big-endian metadata length
+//     followed by UTF-8 JSON (`status`, `statusText`, `url`, `redirected`,
+//     `bodyNull`, `headers`, `bodyStream`). No body bytes travel in this
+//     frame;
+//   * when the response has a body, `bodyStream` is the id of a native
+//     `BodyPipe`. The response's `ReadableStream` pulls chunk frames through
+//     `op_body_read` while its consumer demands data (the native worker
+//     blocks at a bounded high-water mark, so a slow consumer applies TCP
+//     backpressure), and `op_body_close` releases the pipe on EOF, error,
+//     cancel or abort;
+//   * a body frame is a `Uint8Array` starting with a one-byte tag:
+//     `0` + raw chunk bytes, `1` (end of body), `2` + UTF-8 error message.
 //
-// The response payload is the `CompletionValue::Bytes` frame produced by
-// `fetch.rs`: a 4-byte big-endian metadata length, a UTF-8 JSON metadata
-// object and the raw body bytes. The JS side decodes it into a `Response`
-// without converting the body through a string.
+// A request with a `ReadableStream` body is buffered in memory before the
+// native op call (the transport has no chunked upload path); the buffer read
+// honors the request signal and the request body counts as disturbed.
+//
+// One dedicated `AbortHandle` resource is allocated per in-flight `fetch()`
+// call (`op_new_abort_controller`): the request's `AbortSignal` is bridged to
+// it with an `'abort'` listener until the fetch settles, and the rid is
+// closed (`op_close_resource`) on settlement. After the response arrives the
+// body stream keeps its own `'abort'` listener (attached on the first read):
+// aborting then errors the body stream with `signal.reason` and closes the
+// native pipe, matching the Fetch Standard's "abort a fetch" body error.
 //
 // Documented boundaries (not bugs):
-//   * fetch() never throws synchronously: construction and op errors reject
-//     the returned promise;
+//   * fetch() never throws synchronously: construction, request buffering
+//     and op errors reject the returned promise;
 //   * the runtime has no origin/CORS model, so every response is reported as
 //     type 'basic' and no preflight/CORS filtering happens;
-//   * abort settles the JS promise immediately and flips the native handle,
-//     but an in-flight ureq socket read is only observed when it returns
-//     (see fetch.rs); the worker's late completion is discarded;
+//   * an in-flight ureq socket read is only observed when it returns; the
+//     worker discards its result then, while the JS promise has already
+//     settled (abort) or the stream has already errored (cancel/abort);
+//   * an unconsumed response body keeps its worker thread blocked at the
+//     pipe's high-water mark until the stream is cancelled, consumed or the
+//     runtime is dropped;
 //   * keepalive/priority/cache modes are carried on `Request` but not acted
 //     on by the transport.
 (() => {
@@ -38,15 +52,126 @@
     if (
         internals === undefined ||
         typeof internals.createFetchResponse !== 'function' ||
-        typeof internals.decodeUtf8 !== 'function'
+        typeof internals.decodeUtf8 !== 'function' ||
+        typeof internals.readAllBytes !== 'function'
     ) {
         return;
+    }
+
+    const FRAME_CHUNK = 0;
+    const FRAME_EOF = 1;
+    const FRAME_ERROR = 2;
+
+    // Builds the response body stream around a native body pipe id. The
+    // abort listener is attached lazily on the first pull so an unread body
+    // of a long-lived signal does not accumulate listeners; an already
+    // aborted signal errors the stream as soon as it is read.
+    function createNetworkBodyStream(streamId, signal) {
+        let finished = false;
+        let nativeOpen = true;
+        let abortHook = null;
+
+        function closeNative() {
+            if (nativeOpen) {
+                nativeOpen = false;
+                ops.op_body_close(streamId);
+            }
+        }
+
+        function detachAbort() {
+            if (abortHook !== null) {
+                signal.removeEventListener('abort', abortHook);
+                abortHook = null;
+            }
+        }
+
+        function finish() {
+            finished = true;
+            detachAbort();
+            closeNative();
+        }
+
+        function fail(controller, error) {
+            if (finished) {
+                return;
+            }
+            finish();
+            controller.error(error);
+        }
+
+        return new ReadableStream({
+            pull(controller) {
+                if (finished) {
+                    return undefined;
+                }
+                if (signal.aborted) {
+                    fail(controller, signal.reason);
+                    return undefined;
+                }
+                if (abortHook === null) {
+                    abortHook = () => {
+                        if (finished) {
+                            return;
+                        }
+                        finish();
+                        controller.error(signal.reason);
+                    };
+                    signal.addEventListener('abort', abortHook, { once: true });
+                }
+                ops.op_body_read(streamId).then(
+                    (frame) => {
+                        if (finished) {
+                            return;
+                        }
+                        if (!(frame instanceof Uint8Array) || frame.length === 0) {
+                            fail(
+                                controller,
+                                new TypeError('fetch failed: malformed body frame'),
+                            );
+                            return;
+                        }
+                        const tag = frame[0];
+                        if (tag === FRAME_CHUNK) {
+                            controller.enqueue(frame.slice(1));
+                            return;
+                        }
+                        if (tag === FRAME_EOF) {
+                            finish();
+                            controller.close();
+                            return;
+                        }
+                        if (tag === FRAME_ERROR) {
+                            const message = internals.decodeUtf8(frame.subarray(1));
+                            fail(
+                                controller,
+                                new TypeError('fetch failed: ' + message),
+                            );
+                            return;
+                        }
+                        fail(
+                            controller,
+                            new TypeError('fetch failed: malformed body frame'),
+                        );
+                    },
+                    (error) => {
+                        if (finished) {
+                            return;
+                        }
+                        fail(controller, error);
+                    },
+                );
+                return undefined;
+            },
+            cancel() {
+                finish();
+            },
+        });
     }
 
     // Decodes the native response frame into a Response. A malformed frame
     // is a platform bug, reported as a TypeError rejection rather than a
     // synchronous throw.
-    function decodeResponseFrame(payload) {
+    function decodeResponseFrame(payload, signal) {
         if (!(payload instanceof Uint8Array) || payload.length < 4) {
             throw new TypeError('fetch failed: malformed response frame');
         }
@@ -63,24 +188,31 @@
             payload.subarray(4, 4 + metaLength),
         );
         const meta = JSON.parse(metaText);
+        let bodyStream = null;
+        if (!meta.bodyNull) {
+            if (
+                typeof meta.bodyStream !== 'number' ||
+                !Number.isInteger(meta.bodyStream) ||
+                meta.bodyStream <= 0
+            ) {
+                throw new TypeError('fetch failed: malformed response frame');
+            }
+            bodyStream = createNetworkBodyStream(meta.bodyStream, signal);
+        }
         return internals.createFetchResponse({
             status: meta.status,
             statusText: meta.statusText,
             url: meta.url,
             redirected: meta.redirected,
             headers: meta.headers,
-            bodyBytes: meta.bodyNull ? null : payload.slice(4 + metaLength),
+            bodyBytes: null,
+            bodyStream,
         });
     }
 
-    function fetch(input, init) {
-        let request;
-        try {
-            request = new Request(input, init);
-        } catch (error) {
-            return Promise.reject(error);
-        }
-        const record = globalThis.web.__requestForFetch(request);
+    // Performs the native fetch call for an already-built request record and
+    // an optional Latin-1 wire body string.
+    function sendRequest(record, bodyWire) {
         const signal = record.signal;
         return new Promise((resolve, reject) => {
             if (signal.aborted) {
@@ -137,7 +269,7 @@
                     record.url,
                     record.method,
                     JSON.stringify(record.headers),
-                    record.body === null ? undefined : record.body,
+                    bodyWire === null ? undefined : bodyWire,
                     rid,
                     record.redirect,
                 );
@@ -160,7 +292,7 @@
                     }
                     let response;
                     try {
-                        response = decodeResponseFrame(payload);
+                        response = decodeResponseFrame(payload, signal);
                     } catch (error) {
                         fail(error);
                         return;
@@ -172,5 +304,37 @@
         });
     }
 
+    function fetch(input, init) {
+        let record;
+        try {
+            const request = new Request(input, init);
+            record = globalThis.web.__requestForFetch(request);
+        } catch (error) {
+            return Promise.reject(error);
+        }
+        if (record.bodyUsed) {
+            return Promise.reject(
+                new TypeError('fetch failed: Request body has already been used'),
+            );
+        }
+        if (record.body !== null) {
+            return sendRequest(record, record.body);
+        }
+        if (record.bodyStream !== null) {
+            // Stream request body: buffered in memory before the native op
+            // call (no chunked upload path in the transport).
+            return internals
+                .readAllBytes(record.bodyStream, record.signal)
+                .then(
+                    (bytes) => sendRequest(record, internals.bytesToWire(bytes)),
+                    (error) => Promise.reject(error),
+                );
+        }
+        return sendRequest(record, null);
+    }
+
     globalThis.fetch = fetch;
+
+    // Diagnostics/test hook: number of native body pipes still open.
+    globalThis.web.__bodyStreamCount = () => ops.op_body_stream_count();
 })();

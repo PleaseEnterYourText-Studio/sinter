@@ -1,6 +1,6 @@
-//! `fetch` — the Week-4 Step 2c HTTP bridge.
+//! `fetch` — the Week-4 Step 2c/2d HTTP bridge with streaming bodies.
 //!
-//! Two ops back the JS `fetch()` wrapper (`fetch_bootstrap.js`):
+//! The JS `fetch()` wrapper (`fetch_bootstrap.js`) talks to these ops:
 //!
 //! * `op_fetch` (async) takes the already-validated request record from
 //!   `web.__requestForFetch` — URL, method, a JSON array of `[name, value]`
@@ -8,13 +8,46 @@
 //!   of a dedicated per-request `AbortHandle`, and the redirect mode — spawns
 //!   a worker thread and runs the HTTP exchange through `ureq`. The
 //!   completion payload is `CompletionValue::Bytes`: a 4-byte big-endian
-//!   metadata length, a UTF-8 JSON metadata object (`status`, `statusText`,
-//!   `url`, `redirected`, `bodyNull`, `headers`) and the raw response body
-//!   bytes. The JS wrapper decodes the frame into a `Response` (body bytes
-//!   never round-trip through a string);
-//! * `op_close_resource` (sync) removes a resource from `OpState`. The JS
-//!   wrapper closes the per-request handle rid as soon as the fetch settles,
-//!   so a completed fetch leaves no native resource behind.
+//!   metadata length followed by a UTF-8 JSON metadata object (`status`,
+//!   `statusText`, `url`, `redirected`, `bodyNull`, `bodyStream`, `headers`).
+//!   Response body bytes are *not* in this frame;
+//! * `op_body_read` (async) reads the next body frame from the native
+//!   `BodyPipe` named by `bodyStream`: `0` + chunk bytes, `1` (end of body),
+//!   or `2` + UTF-8 error message. The promise fulfills with the frame as a
+//!   `Uint8Array`;
+//! * `op_body_close` (sync) removes a body pipe from the runtime's registry,
+//!   wakes the worker and aborts waiting reads. Called by JS on EOF, stream
+//!   error, cancel and abort;
+//! * `op_body_stream_count` (sync, diagnostics) reports how many pipes are
+//!   still registered;
+//! * `op_close_resource` (sync) removes a resource from `OpState`; the JS
+//!   wrapper closes the per-request abort handle rid as soon as the fetch
+//!   settles, so a completed fetch leaves no native resource behind.
+//!
+//! # Streaming model
+//!
+//! `op_fetch` creates a `BodyPipe` per request (a bounded queue + waiters,
+//! guarded by a `Mutex`/`Condvar`). The worker fulfills the fetch promise
+//! with the metadata frame as soon as the final response headers arrive
+//! (after all redirect hops), registers the pipe in the runtime's
+//! `BodyStreams` registry (an `OpState` extension, id allocated from a
+//! per-runtime counter) and then keeps reading the body in 32 KiB chunks:
+//!
+//! * a chunk goes straight to the oldest waiting `op_body_read` promise, or
+//!   is buffered; once the buffered bytes reach the high-water mark the
+//!   worker blocks on the condvar (TCP backpressure) until the consumer
+//!   drains the queue or closes the pipe;
+//! * end of body, read errors, the 64 MiB cap and mid-body aborts become a
+//!   terminal frame delivered after any buffered chunks;
+//! * `op_body_close` marks the pipe closed, wakes the worker, and aborts every
+//!   waiting `op_body_read` handle so the runtime's pending table is reaped
+//!   on the next poll (the JS reader resolved its own read promise already).
+//!
+//! Dropping the runtime drops the extension map, whose `BodyStreams::drop`
+//! closes every pipe: blocked workers wake up and exit. A fetch that fails
+//! before the final headers never inserts its pipe, so nothing leaks on the
+//! error path. An unconsumed body keeps its worker blocked at the high-water
+//! mark until the stream is cancelled, consumed, or the runtime is dropped.
 //!
 //! # Transport
 //!
@@ -39,7 +72,8 @@
 //! needs an origin model this runtime does not have yet). The policy lives
 //! here rather than in ureq's built-in redirect follower because ureq turns
 //! every non-GET/HEAD method into GET on 301/302 (curl's rule), while the
-//! Fetch Standard rewrites only POST.
+//! Fetch Standard rewrites only POST. Intermediate redirect responses are
+//! dropped unread, so their connections are not reused.
 //!
 //! Cancellation is cooperative: the abort handle is checked before every hop
 //! and before every body chunk read, and the promise bound to the handle is
@@ -55,17 +89,21 @@
 //! exposes UTF-8 header values); there is no proxy, cookie jar or HTTP cache
 //! layer, and no `deflate` decoding.
 //!
-//! # rid reclamation responsibilities
+//! # rid / resource reclamation responsibilities
 //!
 //! | Resource | Creator | Normal close | On abort | Runtime drop |
 //! |---|---|---|---|---|
-//! | per-request `AbortHandle` (rid) | JS `fetch` via `op_new_abort_controller` | closed by the JS wrapper through `op_close_resource` when the fetch settles | same: the wrapper's settlement handler runs after the reaped rejection | destroyed with `OpState`, exactly once |
-//! | pending promise | `op_fetch` via `create_pending_promise_with_abort` | removed on settlement | reaped by `poll_event_loop` with an `AbortError` | root released by the pending-table drop |
+//! | per-request `AbortHandle` (rid) | JS `fetch` via `op_new_abort_controller` | closed by the JS wrapper through `op_close_resource` when the headers settle | same: the wrapper's settlement handler runs after the reaped rejection | destroyed with `OpState`, exactly once |
+//! | pending `op_fetch` promise | `op_fetch` via `create_pending_promise_with_abort` | removed on settlement | reaped by `poll_event_loop` with an `AbortError` | root released by the pending-table drop |
+//! | `BodyPipe` (stream id) | worker after final headers, inserted into the `BodyStreams` extension registry | `op_body_close` on EOF, error frame, stream cancel or abort | same (abort listener closes the pipe) | `BodyStreams::drop` closes every pipe and wakes blocked workers |
+//! | pending `op_body_read` promise | `op_body_read` via `create_cancellable_pending_promise` | removed when the worker or the op fulfills it | `op_body_close` aborts waiting handles; reaped by `poll_event_loop` | root released by the pending-table drop |
 //! | `ureq::Agent` + pool | `fetch_agent` (first `op_fetch`; extension map entry, not a rid) | never closed — reused by later fetches | same | dropped with `OpState`, closing idle connections |
-//! | worker thread | `op_fetch` | exits after sending the completion | sees `is_aborted()`, returns without settling (its completion is ignored if the promise was already reaped) | sender returns `Closed`; worker exits |
+//! | worker thread | `op_fetch` | exits after delivering the terminal body frame (or headers-only for null bodies) | wakes on the closed pipe / sees `is_aborted()` and exits | sender returns `Closed`; worker exits |
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -73,16 +111,28 @@ use ::url::Url;
 use bytes::Bytes;
 use serde_json::json;
 use sinter_core::{
-    AbortHandle, CompletionError, CompletionSender, CompletionValue, OpDescriptor, OpError,
-    OpInvocation, OpResult, OpState, Value,
+    AbortHandle, CompletionError, CompletionSendError, CompletionSender, CompletionValue,
+    OpDescriptor, OpError, OpInvocation, OpResult, OpState, Value,
 };
 
 /// Extension-state key under which the per-runtime `ureq::Agent` (connection
 /// pool included) is stored in `OpState`.
 const FETCH_AGENT_KEY: &str = "web.fetch_agent";
+/// Extension-state key under which the per-runtime body-stream registry is
+/// stored in `OpState`.
+const BODY_STREAMS_KEY: &str = "web.body_streams";
 
-/// Maximum size of a response body held in memory.
+/// Maximum size of a response body read per request.
 const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Size of one socket read while pumping a response body.
+const BODY_READ_CHUNK_BYTES: usize = 32 * 1024;
+/// Buffered bytes at which the worker blocks until the JS consumer catches up.
+const BODY_HIGH_WATER_BYTES: usize = 256 * 1024;
+/// Body frame tags shared with `fetch_bootstrap.js`.
+const BODY_FRAME_CHUNK: u8 = 0;
+const BODY_FRAME_EOF: u8 = 1;
+const BODY_FRAME_ERROR: u8 = 2;
+
 /// Maximum number of redirects followed in `follow` mode (Fetch Standard).
 const MAX_REDIRECTS: usize = 20;
 /// Socket connect timeout per attempt.
@@ -95,16 +145,22 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// trickles bytes forever.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Boxed reader for a final response body.
+type BodyReader = Box<dyn Read + Send + Sync + 'static>;
+
 pub(crate) fn descriptors() -> Vec<OpDescriptor> {
     vec![
         OpDescriptor::asynchronous("op_fetch", op_fetch),
+        OpDescriptor::asynchronous("op_body_read", op_body_read),
+        OpDescriptor::sync("op_body_close", op_body_close),
+        OpDescriptor::sync("op_body_stream_count", op_body_stream_count),
         OpDescriptor::sync("op_close_resource", op_close_resource),
     ]
 }
 
 /// Removes the resource stored under `rid` (any type) and reports whether one
 /// was present. The JS fetch wrapper uses it to close its per-request abort
-/// handle when the request settles.
+/// handle when the request headers settle.
 fn op_close_resource(
     state: &mut OpState,
     invocation: &mut OpInvocation<'_>,
@@ -133,8 +189,278 @@ fn fetch_agent(state: &mut OpState) -> ureq::Agent {
     agent
 }
 
+/// Returns the runtime's body-stream registry, creating it on first use.
+fn body_streams(state: &mut OpState) -> Arc<BodyStreams> {
+    if let Some(streams) = state.extension::<Arc<BodyStreams>>(BODY_STREAMS_KEY) {
+        return Arc::clone(streams);
+    }
+    let streams = Arc::new(BodyStreams::new());
+    state.set_extension(BODY_STREAMS_KEY, Arc::clone(&streams));
+    streams
+}
+
+/// Looks up an existing body-stream registry without creating one.
+fn existing_body_streams(state: &OpState) -> Option<Arc<BodyStreams>> {
+    state
+        .extension::<Arc<BodyStreams>>(BODY_STREAMS_KEY)
+        .map(Arc::clone)
+}
+
+// ---------------------------------------------------------------- pipe ------
+
+/// One terminal outcome delivered by a body pipe after all buffered chunks.
+#[derive(Clone, Debug)]
+enum BodyTerminal {
+    Eof,
+    Error(String),
+}
+
+impl BodyTerminal {
+    fn frame(&self) -> CompletionValue {
+        match self {
+            Self::Eof => CompletionValue::Bytes(Bytes::from_static(&[BODY_FRAME_EOF])),
+            Self::Error(message) => {
+                let mut bytes = Vec::with_capacity(1 + message.len());
+                bytes.push(BODY_FRAME_ERROR);
+                bytes.extend_from_slice(message.as_bytes());
+                CompletionValue::Bytes(Bytes::from(bytes))
+            }
+        }
+    }
+}
+
+struct BodyWaiter {
+    promise_id: u32,
+    handle: AbortHandle,
+}
+
+struct PipeInner {
+    /// Chunks already read from the socket and not yet handed to a reader.
+    chunks: VecDeque<Bytes>,
+    buffered_bytes: usize,
+    /// Pending `op_body_read` promises, oldest first.
+    waiters: VecDeque<BodyWaiter>,
+    /// Terminal outcome, set once by the worker; delivered after the queue.
+    terminal: Option<BodyTerminal>,
+    /// JS closed the stream: stop delivering, wake the worker.
+    closed: bool,
+}
+
+/// Result of registering an `op_body_read` against a pipe.
+enum ReadDecision {
+    /// The frame can be delivered at once (buffered chunk, terminal or EOF
+    /// for an already-closed pipe).
+    Frame(CompletionValue),
+    /// The promise id was queued; the worker (or a later close) will settle it.
+    Waiting,
+}
+
+/// Shared state between one response's worker thread and the owning thread's
+/// `op_body_read` / `op_body_close` calls.
+struct BodyPipe {
+    inner: Mutex<PipeInner>,
+    space: Condvar,
+    sender: CompletionSender,
+}
+
+impl BodyPipe {
+    fn new(sender: CompletionSender) -> Self {
+        Self {
+            inner: Mutex::new(PipeInner {
+                chunks: VecDeque::new(),
+                buffered_bytes: 0,
+                waiters: VecDeque::new(),
+                terminal: None,
+                closed: false,
+            }),
+            space: Condvar::new(),
+            sender,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PipeInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// Registers a read: hands out a buffered chunk or terminal frame when
+    /// one is ready, otherwise queues the promise id for the worker.
+    fn request_read(&self, promise_id: u32, handle: AbortHandle) -> ReadDecision {
+        let mut inner = self.lock();
+        if inner.closed {
+            return ReadDecision::Frame(CompletionValue::Bytes(Bytes::from_static(&[
+                BODY_FRAME_EOF,
+            ])));
+        }
+        if let Some(chunk) = inner.chunks.pop_front() {
+            inner.buffered_bytes = inner.buffered_bytes.saturating_sub(chunk.len());
+            self.space.notify_one();
+            return ReadDecision::Frame(chunk_frame(chunk));
+        }
+        if let Some(terminal) = inner.terminal.clone() {
+            return ReadDecision::Frame(terminal.frame());
+        }
+        inner.waiters.push_back(BodyWaiter { promise_id, handle });
+        ReadDecision::Waiting
+    }
+
+    /// Hands a chunk to the oldest waiting read, or buffers it. Blocks on the
+    /// condvar while the buffer is at the high-water mark; returns `false`
+    /// when the pipe was closed and the worker should stop.
+    fn deliver_chunk(&self, chunk: Bytes) -> bool {
+        let mut inner = self.lock();
+        loop {
+            if inner.closed {
+                return false;
+            }
+            if let Some(waiter) = inner.waiters.pop_front() {
+                drop(inner);
+                let sent = self.sender.fulfill(waiter.promise_id, chunk_frame(chunk));
+                return sent.is_ok();
+            }
+            if inner.buffered_bytes < BODY_HIGH_WATER_BYTES || inner.chunks.is_empty() {
+                inner.buffered_bytes += chunk.len();
+                inner.chunks.push_back(chunk);
+                return true;
+            }
+            inner = self
+                .space
+                .wait(inner)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Records a terminal outcome. A waiting read receives it immediately;
+    /// the terminal also stays stored so a later read (or a read racing the
+    /// terminal) observes the same outcome after buffered chunks drain.
+    fn deliver_terminal(&self, terminal: BodyTerminal) {
+        let mut inner = self.lock();
+        if inner.closed {
+            return;
+        }
+        let waiter = inner.waiters.pop_front();
+        let frame = terminal.frame();
+        inner.terminal = Some(terminal);
+        drop(inner);
+        if let Some(waiter) = waiter {
+            let _ = self.sender.fulfill(waiter.promise_id, frame);
+        }
+    }
+
+    /// Closes the pipe: no further chunks or terminal frames are delivered,
+    /// the worker wakes up and every waiting read handle is aborted (the
+    /// owning thread reaps them with an `AbortError` on the next poll).
+    fn close(&self) {
+        let mut inner = self.lock();
+        if inner.closed {
+            return;
+        }
+        inner.closed = true;
+        inner.chunks.clear();
+        inner.buffered_bytes = 0;
+        inner.terminal = None;
+        let waiters = std::mem::take(&mut inner.waiters);
+        self.space.notify_all();
+        drop(inner);
+        for waiter in waiters {
+            waiter.handle.abort();
+        }
+    }
+}
+
+fn chunk_frame(chunk: Bytes) -> CompletionValue {
+    let mut bytes = Vec::with_capacity(1 + chunk.len());
+    bytes.push(BODY_FRAME_CHUNK);
+    bytes.extend_from_slice(&chunk);
+    CompletionValue::Bytes(Bytes::from(bytes))
+}
+
+fn deliver_immediate(sender: &CompletionSender, promise_id: u32, value: CompletionValue) {
+    // `Bytes` clones are cheap refcount bumps, so cloning for the try path
+    // keeps the original available for the full-queue fallback below.
+    match sender.try_fulfill(promise_id, value.clone()) {
+        Ok(()) | Err(CompletionSendError::Closed) => {}
+        Err(CompletionSendError::Full) => {
+            // The bounded completion queue is full. Hand the completion to a
+            // short-lived helper thread so the owning thread never blocks on
+            // its own channel; the promise settles as soon as the queue
+            // drains on a later poll.
+            let sender = sender.clone();
+            let _ = thread::Builder::new()
+                .name("sinter-body-send".to_owned())
+                .spawn(move || {
+                    let _ = sender.fulfill(promise_id, value);
+                });
+        }
+    }
+}
+
+/// Registry of open body pipes, stored as an `OpState` extension so its drop
+/// closes every pipe (waking blocked workers) when the runtime shuts down.
+struct BodyStreams {
+    next_id: AtomicU32,
+    active: Mutex<HashMap<u32, Arc<BodyPipe>>>,
+}
+
+impl BodyStreams {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU32::new(1),
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<u32, Arc<BodyPipe>>> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn insert(&self, pipe: Arc<BodyPipe>) -> u32 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.lock().insert(id, pipe);
+        id
+    }
+
+    fn get(&self, id: u32) -> Option<Arc<BodyPipe>> {
+        self.lock().get(&id).cloned()
+    }
+
+    fn remove(&self, id: u32) -> bool {
+        let removed = self.lock().remove(&id);
+        match removed {
+            Some(pipe) => {
+                pipe.close();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+impl Drop for BodyStreams {
+    fn drop(&mut self) {
+        let pipes: Vec<Arc<BodyPipe>> = {
+            let mut active = self.lock();
+            active.drain().map(|(_, pipe)| pipe).collect()
+        };
+        for pipe in pipes {
+            pipe.close();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ops -------
+
 /// Starts one HTTP exchange on a worker thread and settles a pending promise
-/// bound to the request's abort handle.
+/// bound to the request's abort handle. The completion frame carries the
+/// response metadata (including the body stream id, if the response has a
+/// body); body bytes arrive later through `op_body_read`.
 ///
 /// Arguments (all validated here, before anything is spawned):
 /// 0. `url` — absolute `http://`/`https://` URL without credentials;
@@ -177,9 +503,11 @@ fn op_fetch(state: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<Op
         .cloned()
         .ok_or(OpError::ResourceNotFound { rid: handle_rid })?;
     let agent = fetch_agent(state);
+    let streams = body_streams(state);
 
     let promise_id = invocation.create_pending_promise_with_abort(handle.clone())?;
     let sender = invocation.completion_sender().clone();
+    let pipe = Arc::new(BodyPipe::new(sender.clone()));
     let job = FetchJob {
         url,
         method,
@@ -188,9 +516,20 @@ fn op_fetch(state: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<Op
         redirect,
     };
     let worker_handle = handle.clone();
+    let worker_streams = Arc::downgrade(&streams);
     let spawned = thread::Builder::new()
         .name("sinter-fetch".to_owned())
-        .spawn(move || run_fetch(agent, job, worker_handle, sender, promise_id));
+        .spawn(move || {
+            run_fetch(
+                agent,
+                job,
+                worker_handle,
+                sender,
+                promise_id,
+                pipe,
+                worker_streams,
+            );
+        });
     if let Err(error) = spawned {
         // The pending promise was already registered; reject it through the
         // completion channel so it never stays pending (the JS settlement
@@ -203,6 +542,51 @@ fn op_fetch(state: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<Op
         );
     }
     Ok(OpResult::Async { promise_id })
+}
+
+/// Reads the next frame from the body pipe `stream_id` (argument 0). The
+/// pending promise is cancellable so `op_body_close` can abort a waiting read
+/// when the JS stream is cancelled or the request is aborted.
+fn op_body_read(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let stream_id = invocation.arg_u32(0)?;
+    let streams =
+        existing_body_streams(state).ok_or(OpError::ResourceNotFound { rid: stream_id })?;
+    let pipe = streams
+        .get(stream_id)
+        .ok_or(OpError::ResourceNotFound { rid: stream_id })?;
+    let (promise_id, handle) = invocation.create_cancellable_pending_promise()?;
+    match pipe.request_read(promise_id, handle) {
+        ReadDecision::Waiting => {}
+        ReadDecision::Frame(frame) => {
+            deliver_immediate(invocation.completion_sender(), promise_id, frame);
+        }
+    }
+    Ok(OpResult::Async { promise_id })
+}
+
+/// Closes the body pipe `stream_id` (argument 0), returning whether a pipe
+/// was open. Idempotent: the JS stream calls it on EOF, error, cancel and
+/// abort.
+fn op_body_close(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let stream_id = invocation.arg_u32(0)?;
+    let removed = existing_body_streams(state).is_some_and(|streams| streams.remove(stream_id));
+    Ok(OpResult::Sync(Value::from_bool(removed)))
+}
+
+/// Number of body pipes still open (diagnostics and leak assertions).
+fn op_body_stream_count(
+    state: &mut OpState,
+    _: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let count = existing_body_streams(state).map_or(0, |streams| streams.len());
+    let count = count.min(i32::MAX as usize) as i32;
+    Ok(OpResult::Sync(Value::from_i32(count)))
 }
 
 // ------------------------------------------------------------- request ------
@@ -356,6 +740,8 @@ fn run_fetch(
     handle: AbortHandle,
     sender: CompletionSender,
     promise_id: u32,
+    pipe: Arc<BodyPipe>,
+    streams: Weak<BodyStreams>,
 ) {
     let outcome = fetch_blocking(&agent, &job, &handle);
     if handle.is_aborted() {
@@ -365,32 +751,112 @@ fn run_fetch(
         );
         return;
     }
-    match outcome {
-        Ok(response) => match encode_response(response) {
-            Ok(payload) => {
-                let _ = sender.fulfill(promise_id, CompletionValue::Bytes(payload));
-            }
-            Err(message) => {
-                let _ = sender.reject(promise_id, CompletionError::type_error(message));
-            }
-        },
+    let response = match outcome {
+        Ok(response) => response,
         Err(FetchFailure::Aborted) => {
             let _ = sender.reject(
                 promise_id,
                 CompletionError::abort("The operation was aborted"),
             );
+            return;
         }
         Err(FetchFailure::Network(message)) => {
             let _ = sender.reject(
                 promise_id,
                 CompletionError::type_error(format!("fetch failed: {message}")),
             );
+            return;
+        }
+    };
+
+    // A body response registers its pipe only once the final headers exist:
+    // a fetch that fails earlier leaves no registry entry behind.
+    let stream_id = if response.body_null {
+        None
+    } else {
+        match streams.upgrade() {
+            Some(registry) => Some(registry.insert(Arc::clone(&pipe))),
+            None => {
+                let _ = sender.reject(
+                    promise_id,
+                    CompletionError::type_error("fetch failed: runtime is shutting down"),
+                );
+                return;
+            }
+        }
+    };
+    let payload = match encode_response(&response, stream_id) {
+        Ok(payload) => payload,
+        Err(message) => {
+            if let Some(id) = stream_id
+                && let Some(registry) = streams.upgrade()
+            {
+                registry.remove(id);
+            }
+            let _ = sender.reject(promise_id, CompletionError::type_error(message));
+            return;
+        }
+    };
+    if sender
+        .fulfill(promise_id, CompletionValue::Bytes(payload))
+        .is_err()
+    {
+        // The runtime was dropped while the response was in flight: release
+        // the registry entry so no pipe outlives the runtime.
+        if let Some(id) = stream_id
+            && let Some(registry) = streams.upgrade()
+        {
+            registry.remove(id);
+        }
+        return;
+    }
+    let Some(reader) = response.reader else {
+        return;
+    };
+    pump_body(reader, &pipe, &handle);
+}
+
+/// Streams the final response body into `pipe` in 32 KiB chunks until EOF,
+/// error, the 64 MiB cap, abort or a JS close.
+fn pump_body(mut reader: BodyReader, pipe: &BodyPipe, handle: &AbortHandle) {
+    let mut chunk = vec![0u8; BODY_READ_CHUNK_BYTES];
+    let mut total: usize = 0;
+    loop {
+        if pipe.is_closed() {
+            return;
+        }
+        if handle.is_aborted() {
+            pipe.deliver_terminal(BodyTerminal::Error("The operation was aborted".to_owned()));
+            return;
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => {
+                pipe.deliver_terminal(BodyTerminal::Eof);
+                return;
+            }
+            Ok(read) => read,
+            Err(error) => {
+                pipe.deliver_terminal(BodyTerminal::Error(error.to_string()));
+                return;
+            }
+        };
+        total = total.saturating_add(read);
+        if total > MAX_RESPONSE_BODY_BYTES {
+            pipe.deliver_terminal(BodyTerminal::Error(format!(
+                "response body exceeds {MAX_RESPONSE_BODY_BYTES} bytes"
+            )));
+            return;
+        }
+        let bytes = Bytes::copy_from_slice(&chunk[..read]);
+        if !pipe.deliver_chunk(bytes) {
+            return;
         }
     }
 }
 
-/// One HTTP exchange plus redirect handling. Only the final response body is
-/// kept; bodies of intermediate redirect responses are dropped.
+/// One HTTP exchange plus redirect handling. Returns the final response
+/// headers with an unread body reader; bodies of intermediate redirect
+/// responses are dropped.
 fn fetch_blocking(
     agent: &ureq::Agent,
     job: &FetchJob,
@@ -410,7 +876,7 @@ fn fetch_blocking(
         let outcome = send_once(agent, &url, &method, &headers, body.as_deref(), handle)?;
         let is_redirect = matches!(outcome.status, 301 | 302 | 303 | 307 | 308);
         let location = if is_redirect {
-            header_value(&outcome.headers, "location")
+            header_value(&outcome.headers, "location").map(str::to_owned)
         } else {
             None
         };
@@ -430,7 +896,7 @@ fn fetch_blocking(
                     return Err(FetchFailure::network("too many redirects"));
                 }
                 let next = url
-                    .join(location)
+                    .join(&location)
                     .map_err(|_| FetchFailure::network("invalid redirect location"))?;
                 if next.username() != "" || next.password().is_some() {
                     return Err(FetchFailure::network(
@@ -471,6 +937,8 @@ fn fetch_blocking(
                         )
                     });
                 }
+                // Dropping the hop's body reader without reading closes the
+                // connection instead of returning it to the pool.
                 drop(outcome);
                 url = next;
                 redirected = true;
@@ -485,18 +953,18 @@ struct FetchedResponse {
     url: String,
     redirected: bool,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
     body_null: bool,
+    reader: Option<BodyReader>,
 }
 
-struct RawResponse {
+struct HopResponse {
     status: u16,
     status_text: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    reader: BodyReader,
 }
 
-impl RawResponse {
+impl HopResponse {
     fn into_response(self, url: &Url, method: &str, redirected: bool) -> FetchedResponse {
         let body_null = method == "HEAD" || matches!(self.status, 101 | 204 | 205 | 304);
         FetchedResponse {
@@ -505,8 +973,8 @@ impl RawResponse {
             url: url.to_string(),
             redirected,
             headers: self.headers,
-            body: if body_null { Vec::new() } else { self.body },
             body_null,
+            reader: if body_null { None } else { Some(self.reader) },
         }
     }
 }
@@ -539,13 +1007,10 @@ impl FetchFailure {
     }
 }
 
-fn io_failure(error: &std::io::Error) -> FetchFailure {
-    FetchFailure::Network(error.to_string())
-}
-
 // -------------------------------------------------------------- ureq hop ----
 
-/// Sends one request through ureq and reads the whole response body.
+/// Sends one request through ureq and returns the response headers with the
+/// body still unread.
 ///
 /// `ureq::Agent` has redirects disabled, so 3xx comes back as an ordinary
 /// response and the redirect policy stays in [`fetch_blocking`]. 4xx/5xx are
@@ -559,7 +1024,7 @@ fn send_once(
     headers: &[(String, String)],
     body: Option<&[u8]>,
     handle: &AbortHandle,
-) -> Result<RawResponse, FetchFailure> {
+) -> Result<HopResponse, FetchFailure> {
     if handle.is_aborted() {
         return Err(FetchFailure::Aborted);
     }
@@ -598,57 +1063,35 @@ fn send_once(
             response_headers.push((name.clone(), value.to_owned()));
         }
     }
-
-    let body_null = method == "HEAD" || matches!(status, 101 | 204 | 205 | 304);
-    let mut body_bytes = Vec::new();
-    if !body_null {
-        let mut reader = response.into_reader();
-        let mut chunk = [0u8; 32 * 1024];
-        loop {
-            if handle.is_aborted() {
-                return Err(FetchFailure::Aborted);
-            }
-            let read = match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(error) => return Err(io_failure(&error)),
-            };
-            if body_bytes.len() + read > MAX_RESPONSE_BODY_BYTES {
-                return Err(FetchFailure::Network(format!(
-                    "response body exceeds {MAX_RESPONSE_BODY_BYTES} bytes"
-                )));
-            }
-            body_bytes.extend_from_slice(&chunk[..read]);
-        }
-    }
-    Ok(RawResponse {
+    let reader = response.into_reader();
+    Ok(HopResponse {
         status,
         status_text,
         headers: response_headers,
-        body: body_bytes,
+        reader,
     })
 }
 
 // ------------------------------------------------------------- encoding -----
 
-/// Encodes the response as the `CompletionValue::Bytes` frame the JS wrapper
-/// decodes: `u32` big-endian metadata length, UTF-8 JSON metadata, raw body
-/// bytes.
-fn encode_response(response: FetchedResponse) -> Result<Bytes, String> {
+/// Encodes the response metadata as the `CompletionValue::Bytes` frame the
+/// JS wrapper decodes: `u32` big-endian metadata length plus UTF-8 JSON
+/// metadata. `bodyStream` is the body pipe id, or `null` for a null body.
+fn encode_response(response: &FetchedResponse, stream_id: Option<u32>) -> Result<Bytes, String> {
     let meta = json!({
         "status": response.status,
         "statusText": response.status_text,
         "url": response.url,
         "redirected": response.redirected,
         "bodyNull": response.body_null,
+        "bodyStream": stream_id,
         "headers": response.headers,
     })
     .to_string();
     let meta_len = u32::try_from(meta.len())
         .map_err(|_| "fetch failed: response metadata too large".to_owned())?;
-    let mut payload = Vec::with_capacity(4 + meta.len() + response.body.len());
+    let mut payload = Vec::with_capacity(4 + meta.len());
     payload.extend_from_slice(&meta_len.to_be_bytes());
     payload.extend_from_slice(meta.as_bytes());
-    payload.extend_from_slice(&response.body);
     Ok(Bytes::from(payload))
 }
