@@ -1,8 +1,11 @@
 //! End-to-end tests for the single-threaded runtime core.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use sinter_core::{
-    CompletionError, CompletionValue, Extension, JitMode, OpDescriptor, OpError, OpInvocation,
-    OpResult, OpState, RuntimeCore, RuntimeOptions, SinterError, Value,
+    AbortHandle, CompletionError, CompletionValue, Extension, JitMode, OpDescriptor, OpError,
+    OpInvocation, OpResult, OpState, RuntimeCore, RuntimeOptions, SinterError, Value,
 };
 
 fn op_add(_: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<OpResult, OpError> {
@@ -383,4 +386,440 @@ fn dropping_runtime_releases_pending_promises_and_closes_sender() {
             .fulfill(promise_id, CompletionValue::Undefined)
             .is_err()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation (AbortHandle) and backpressure.
+//
+// `op_defer_cancellable` registers a cancellable pending promise and exposes
+// both its id and abort handle through extension state so tests can drive the
+// cancellation from Rust; `op_cancel_last` lets JavaScript cancel the most
+// recent deferred promise (the path a Week-4 `AbortController` would use).
+// ---------------------------------------------------------------------------
+
+fn op_defer_cancellable(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let (promise_id, handle) = invocation.create_cancellable_pending_promise()?;
+    let _ = state.set_extension("last_promise_id", promise_id);
+    let _ = state.set_extension("last_abort_handle", handle);
+    Ok(OpResult::Async { promise_id })
+}
+
+fn op_cancel_last(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let promise_id = state
+        .extension::<u32>("last_promise_id")
+        .copied()
+        .ok_or_else(|| OpError::internal("no deferred promise to cancel"))?;
+    Ok(OpResult::Sync(Value::from_bool(
+        invocation.abort_pending(promise_id),
+    )))
+}
+
+struct CancelExtension;
+
+impl Extension for CancelExtension {
+    fn name(&self) -> &'static str {
+        "cancel"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![
+            OpDescriptor::asynchronous("op_defer_cancellable", op_defer_cancellable),
+            OpDescriptor::sync("op_cancel_last", op_cancel_last),
+        ]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        r#"
+        globalThis.cancelDemo = {
+            defer: () => Deno.core.ops.op_defer_cancellable(),
+            cancelLast: () => Deno.core.ops.op_cancel_last(),
+        };
+        "#
+    }
+}
+
+fn last_promise_id(core: &RuntimeCore) -> u32 {
+    core.with_op_state(|state| state.extension::<u32>("last_promise_id").copied())
+        .expect("op state")
+        .expect("a deferred promise id")
+}
+
+#[test]
+fn aborting_a_pending_promise_rejects_it_with_abort_error() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(CancelExtension).expect("register");
+
+    core.eval_script(
+        "defer.js",
+        "globalThis.out = ''; cancelDemo.defer().catch(e => { globalThis.out = e.name + ':' + e.message; });",
+    )
+    .expect("eval");
+    let promise_id = last_promise_id(&core);
+    assert_eq!(core.pending_promise_count(), 1);
+
+    // The op's handle clone observes the abort (clones share state).
+    let handle = core
+        .with_op_state(|state| state.extension::<AbortHandle>("last_abort_handle").cloned())
+        .expect("op state")
+        .expect("abort handle");
+    assert!(!handle.is_aborted());
+
+    assert!(core.abort_pending(promise_id));
+    assert!(handle.is_aborted());
+
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_aborted, 1);
+    assert_eq!(report.promises_settled, 0);
+    assert_eq!(core.pending_promise_count(), 0);
+
+    let value = core.eval_script("read.js", "out").expect("eval");
+    assert_eq!(
+        core.value_to_string(value).expect("to string"),
+        "AbortError:The operation was aborted"
+    );
+
+    // The entry is gone: further aborts report false and a late completion
+    // for the aborted id is ignored instead of settling anything.
+    assert!(!core.abort_pending(promise_id));
+    assert_eq!(
+        core.completion_sender()
+            .try_fulfill(promise_id, CompletionValue::String("late".to_owned())),
+        Ok(())
+    );
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 0);
+    assert_eq!(report.promises_aborted, 0);
+}
+
+#[test]
+fn abort_wins_over_completion_queued_before_the_next_poll() {
+    // Locks the first-settlement-wins ordering *within one poll*: the pending
+    // table is reaped before completion messages are drained, so a completion
+    // that arrives after abort() but before poll_event_loop cannot override
+    // the AbortError.
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(CancelExtension).expect("register");
+
+    core.eval_script(
+        "defer.js",
+        "globalThis.out = ''; cancelDemo.defer().catch(e => { globalThis.out = e.name + ':' + e.message; });",
+    )
+    .expect("eval");
+    let promise_id = last_promise_id(&core);
+
+    // 1. Abort marks the entry (not yet reaped).
+    assert!(core.abort_pending(promise_id));
+    // 2. A late completion is queued BEFORE the next poll.
+    core.completion_sender()
+        .try_fulfill(promise_id, CompletionValue::String("late".to_owned()))
+        .expect("queue has room");
+    assert_eq!(core.pending_promise_count(), 1);
+
+    // 3. One poll performs both steps: reap first, then drain.
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_aborted, 1);
+    assert_eq!(report.promises_settled, 0);
+    assert_eq!(core.pending_promise_count(), 0);
+
+    let value = core.eval_script("read.js", "out").expect("eval");
+    assert_eq!(
+        core.value_to_string(value).expect("to string"),
+        "AbortError:The operation was aborted"
+    );
+}
+
+#[test]
+fn full_queue_leaves_pending_promises_intact_and_retryable() {
+    // A `Full` result means the message was NOT queued; the pending promise
+    // must stay in the table exactly as it was, and a retry after the queue
+    // drained must settle it normally (no dangling promise inside one
+    // runtime lifetime).
+    const CAPACITY: u32 = 1024;
+    const OVERFLOW: u32 = 6;
+
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(DemoExtension).expect("register");
+    core.eval_script(
+        "flood.js",
+        &format!(
+            "globalThis.count = 0; for (let i = 0; i < {}; i++) demo.defer().then(() => globalThis.count++);",
+            CAPACITY + OVERFLOW
+        ),
+    )
+    .expect("eval");
+    let total = usize::try_from(CAPACITY + OVERFLOW).expect("total fits usize");
+    assert_eq!(core.pending_promise_count(), total);
+
+    let sender = core.completion_sender();
+    for id in 1..=CAPACITY {
+        let _ = sender.try_fulfill(id, CompletionValue::Int(id as i32));
+    }
+    // The overflow completions are rejected by backpressure.
+    for id in (CAPACITY + 1)..=(CAPACITY + OVERFLOW) {
+        assert_eq!(
+            sender.try_fulfill(id, CompletionValue::Int(id as i32)),
+            Err(sinter_core::CompletionSendError::Full)
+        );
+    }
+
+    // The rejected ids are still pending, untouched: nothing was removed from
+    // the table by the failed send, so there is no hidden loss.
+    assert_eq!(core.pending_promise_count(), total);
+
+    // After the queue drained, the retry goes through and settles normally.
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, usize::try_from(CAPACITY).unwrap());
+    for id in (CAPACITY + 1)..=(CAPACITY + OVERFLOW) {
+        assert_eq!(
+            sender.try_fulfill(id, CompletionValue::Int(id as i32)),
+            Ok(()),
+            "retry after drain should succeed for id {id}"
+        );
+    }
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, usize::try_from(OVERFLOW).unwrap());
+    assert_eq!(core.pending_promise_count(), 0);
+    let value = core.eval_script("read.js", "count").expect("eval");
+    assert_eq!(value.as_i32(), (CAPACITY + OVERFLOW) as i32);
+}
+
+#[test]
+fn javascript_can_cancel_a_pending_op_through_a_sync_op() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(CancelExtension).expect("register");
+
+    // A JS-side controller (Week-4's AbortController will look like this)
+    // cancels the in-flight async op while it is still pending.
+    core.eval_script(
+        "cancel-from-js.js",
+        "globalThis.out = ''; const p = cancelDemo.defer(); p.catch(e => { globalThis.out = e.name; }); cancelDemo.cancelLast();",
+    )
+    .expect("eval");
+    // Nothing settled yet: the rejection happens at the next poll.
+    assert_eq!(core.pending_promise_count(), 1);
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_aborted, 1);
+    assert_eq!(core.pending_promise_count(), 0);
+
+    let value = core.eval_script("read.js", "out").expect("eval");
+    assert_eq!(
+        core.value_to_string(value).expect("to string"),
+        "AbortError"
+    );
+}
+
+#[test]
+fn worker_side_abort_rejection_maps_to_abort_error() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(CancelExtension).expect("register");
+
+    core.eval_script(
+        "worker-abort.js",
+        "globalThis.out = ''; cancelDemo.defer().catch(e => { globalThis.out = e.name + ':' + e.message; });",
+    )
+    .expect("eval");
+    let promise_id = last_promise_id(&core);
+    // A worker that observes cancellation sends an explicit abort rejection.
+    core.completion_sender()
+        .try_reject(promise_id, CompletionError::abort("cancelled by worker"))
+        .expect("queue has room");
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 1);
+    assert_eq!(report.promises_aborted, 0);
+
+    let value = core.eval_script("read.js", "out").expect("eval");
+    assert_eq!(
+        core.value_to_string(value).expect("to string"),
+        "AbortError:cancelled by worker"
+    );
+}
+
+#[test]
+fn completion_channel_applies_backpressure_and_recovers() {
+    // Capacity is `COMPLETION_CHANNEL_CAPACITY` in `sinter-core/src/async_ops.rs`.
+    const CAPACITY: u32 = 1024;
+    let overflow: u32 = 76;
+
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(DemoExtension).expect("register");
+
+    // Create more pending promises than the channel can hold.
+    core.eval_script(
+        "flood.js",
+        &format!(
+            "globalThis.count = 0; for (let i = 0; i < {}; i++) demo.defer().then(() => globalThis.count++);",
+            CAPACITY + overflow
+        ),
+    )
+    .expect("eval");
+    let total = usize::try_from(CAPACITY + overflow).expect("total fits usize");
+    assert_eq!(core.pending_promise_count(), total);
+
+    // Filling to capacity succeeds; the excess is rejected as Full.
+    let sender = core.completion_sender();
+    for id in 1..=CAPACITY {
+        assert_eq!(
+            sender.try_fulfill(id, CompletionValue::Int(id as i32)),
+            Ok(()),
+            "id {id} should fit"
+        );
+    }
+    for id in (CAPACITY + 1)..=(CAPACITY + overflow) {
+        assert_eq!(
+            sender.try_fulfill(id, CompletionValue::Int(id as i32)),
+            Err(sinter_core::CompletionSendError::Full),
+            "id {id} should be rejected by backpressure"
+        );
+    }
+
+    // One poll drains exactly one queue worth of completions.
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, usize::try_from(CAPACITY).unwrap());
+    assert_eq!(
+        core.pending_promise_count(),
+        usize::try_from(overflow).unwrap()
+    );
+
+    // Capacity is free again; the retained completions go through now.
+    for id in (CAPACITY + 1)..=(CAPACITY + overflow) {
+        assert_eq!(
+            sender.try_fulfill(id, CompletionValue::Int(id as i32)),
+            Ok(())
+        );
+    }
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, usize::try_from(overflow).unwrap());
+    assert_eq!(core.pending_promise_count(), 0);
+
+    // Every promise reaction ran.
+    let value = core.eval_script("read.js", "count").expect("eval");
+    assert_eq!(value.as_i32(), (CAPACITY + overflow) as i32);
+}
+
+// ---------------------------------------------------------------------------
+// rid leak assertions: resources owned by a runtime are destroyed exactly
+// once, whether closed explicitly or dropped with the runtime.
+// ---------------------------------------------------------------------------
+
+/// Test resource whose destructor increments a shared counter.
+///
+/// The counter is an `Arc<AtomicU32>` cloned by the test *outside* the
+/// runtime, so the count is still readable after the runtime (and its
+/// `OpState`, including the extension-state copy of the counter) is dropped.
+struct TrackedResource(Arc<AtomicU32>);
+
+impl Drop for TrackedResource {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn op_store_tracked(
+    state: &mut OpState,
+    _invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let counter = state
+        .extension::<Arc<AtomicU32>>("tracked_drop_counter")
+        .cloned()
+        .ok_or_else(|| OpError::internal("drop counter not initialised"))?;
+    let rid = state.put(TrackedResource(counter));
+    let rid_i32 = i32::try_from(rid).map_err(|_| OpError::range_error("rid overflow"))?;
+    Ok(OpResult::Sync(Value::from_i32(rid_i32)))
+}
+
+fn op_close_tracked(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let rid = invocation.arg_u32(0)?;
+    Ok(OpResult::Sync(Value::from_bool(state.remove(rid))))
+}
+
+struct LeakExtension {
+    counter: Arc<AtomicU32>,
+}
+
+impl Extension for LeakExtension {
+    fn name(&self) -> &'static str {
+        "leak"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![
+            OpDescriptor::sync("op_store_tracked", op_store_tracked),
+            OpDescriptor::sync("op_close_tracked", op_close_tracked),
+        ]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        r#"
+        globalThis.leakDemo = {
+            store: () => Deno.core.ops.op_store_tracked(),
+            close: (rid) => Deno.core.ops.op_close_tracked(rid),
+        };
+        "#
+    }
+
+    fn on_init(&self, state: &mut OpState) {
+        let _ = state.set_extension("tracked_drop_counter", Arc::clone(&self.counter));
+    }
+}
+
+#[test]
+fn resources_are_dropped_exactly_once_on_close_and_runtime_drop() {
+    let counter = Arc::new(AtomicU32::new(0));
+    let drops = || counter.load(Ordering::Acquire);
+
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(LeakExtension {
+        counter: Arc::clone(&counter),
+    })
+    .expect("register");
+
+    let rid_value = core
+        .eval_script("store.js", "leakDemo.store()")
+        .expect("eval");
+    let rid_a = u32::try_from(rid_value.as_i32()).expect("rid fits u32");
+    let rid_value = core
+        .eval_script("store2.js", "leakDemo.store()")
+        .expect("eval");
+    let rid_b = u32::try_from(rid_value.as_i32()).expect("rid fits u32");
+    assert_ne!(rid_a, rid_b, "rids are never reused");
+    assert_eq!(core.resource_count().expect("count"), 2);
+
+    let allocated_before = core
+        .with_op_state(|state| state.allocated_count())
+        .expect("op state");
+
+    // Explicit close destroys the first resource.
+    let closed = core
+        .eval_script("close.js", &format!("leakDemo.close({rid_a})"))
+        .expect("eval");
+    assert!(closed.as_bool());
+    assert_eq!(core.resource_count().expect("count"), 1);
+    assert_eq!(drops(), 1);
+
+    // rid allocation stays monotonic across closes (leak accounting sanity).
+    let rid_value = core
+        .eval_script("store3.js", "leakDemo.store()")
+        .expect("eval");
+    let rid_c = u32::try_from(rid_value.as_i32()).expect("rid fits u32");
+    assert!(rid_c > rid_b);
+    let allocated_after = core
+        .with_op_state(|state| state.allocated_count())
+        .expect("op state");
+    assert_eq!(allocated_after, allocated_before + 1);
+
+    // Dropping the runtime with resources still open is the safety net:
+    // each destructor runs exactly once (never zero, never twice). Both
+    // `rid_b` and `rid_c` are still open here, so the counter goes 1 -> 3.
+    assert_eq!(drops(), 1);
+    drop(core);
+    assert_eq!(drops(), 3);
 }

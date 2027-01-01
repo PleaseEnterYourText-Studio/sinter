@@ -21,9 +21,9 @@
 //! VM. The field declaration order in [`RuntimeCore`] encodes the required drop
 //! order; do not reorder fields without re-checking `Drop`.
 
+use crossbeam_channel::Receiver;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
-use std::sync::mpsc::Receiver;
 
 use sinter_libjs::LibJsVm;
 use sinter_libjs::ak::{Utf16FlyString, Utf16String};
@@ -49,6 +49,10 @@ use crate::state::OpState;
 const fn host_property_attributes() -> PropertyAttributes {
     PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE)
 }
+
+/// Message used when the runtime itself rejects an aborted pending promise
+/// (as opposed to a `CompletionError::Abort` sent by a worker).
+const ABORT_DEFAULT_MESSAGE: &str = "The operation was aborted";
 
 /// Options used when creating a [`RuntimeCore`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -415,18 +419,41 @@ impl RuntimeCore {
         self.vm.vm().run_queued_promise_jobs();
     }
 
-    /// Settles completed async ops, fires due engine timers, dispatches
+    /// Settles completed async ops, reaps aborted pending promises (rejecting
+    /// them with an `AbortError`), fires due engine timers, dispatches
     /// deferred events, then drains microtasks.
     ///
     /// One call performs one pass; callers that wait for work should loop until
     /// the returned report is idle, no timers are armed and
     /// [`pending_promise_count`](Self::pending_promise_count) is zero.
     pub fn poll_event_loop(&mut self) -> PollReport {
+        let aborted = self.reap_aborted();
         let settled = self.drain_completions();
         let mut report = self.event_loop.poll();
         report.promises_settled = settled;
+        report.promises_aborted = aborted;
         self.drain_microtasks();
         report
+    }
+
+    /// Marks the pending promise `promise_id` as aborted.
+    ///
+    /// Equivalent to calling [`OpInvocation::abort_pending`](crate::OpInvocation::abort_pending)
+    /// from inside an op: the next [`poll_event_loop`](Self::poll_event_loop)
+    /// rejects the promise with an `AbortError` and drops it from the pending
+    /// table; a completion arriving for the aborted id afterwards is ignored.
+    /// Returns `true` when a pending, cancellable promise existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `false` (instead of erroring) when the pending table is
+    /// currently borrowed, mirroring the tolerant settle path.
+    #[must_use]
+    pub fn abort_pending(&self, promise_id: u32) -> bool {
+        self.pending
+            .try_borrow()
+            .ok()
+            .is_some_and(|pending| pending.abort(promise_id))
     }
 
     /// Returns a clone of the completion sender used by async ops.
@@ -454,6 +481,28 @@ impl RuntimeCore {
             }
         }
         settled
+    }
+
+    /// Removes aborted pending promises and rejects each with an `AbortError`.
+    ///
+    /// Aborted entries are reaped before completion messages are drained, so
+    /// an abort observed before the next poll wins over a late completion.
+    fn reap_aborted(&mut self) -> usize {
+        let roots = match self.pending.try_borrow_mut() {
+            Ok(mut pending) => pending.take_aborted(),
+            Err(_) => return 0,
+        };
+        let aborted = roots.len();
+        for (_id, root) in roots {
+            let engine = self.vm.vm();
+            let promise = root.cell();
+            promise.reject(
+                engine,
+                self.abort_error_value(engine, ABORT_DEFAULT_MESSAGE),
+            );
+            drop(root);
+        }
+        aborted
     }
 
     /// Settles one promise on the owning thread.
@@ -487,13 +536,40 @@ impl RuntimeCore {
     }
 
     fn completion_error_to_value(&self, engine: &Vm, error: CompletionError) -> Value {
+        let is_abort = matches!(error, CompletionError::Abort(_));
         let (kind, message) = match error {
             CompletionError::Type(message) => (ErrorKind::TypeError, message),
             CompletionError::Range(message) => (ErrorKind::RangeError, message),
             CompletionError::Message(message) => (ErrorKind::Error, message),
+            CompletionError::Abort(message) => (ErrorKind::Error, message),
         };
+        if is_abort {
+            self.abort_error_value(engine, &message)
+        } else {
+            let realm = self.realm.cell();
+            Value::from_object(kind.create(engine, realm, Utf16String::from_utf8(&message)))
+        }
+    }
+
+    /// Creates an `Error` instance whose `name` is `AbortError`.
+    ///
+    /// LibJS has no dedicated AbortError kind, so the host overrides the
+    /// inherited `name` on the instance (the standard pattern for DOM
+    /// exception names). An empty `message` keeps the engine default message
+    /// behaviour.
+    fn abort_error_value(&self, engine: &Vm, message: &str) -> Value {
         let realm = self.realm.cell();
-        Value::from_object(kind.create(engine, realm, Utf16String::from_utf8(&message)))
+        let error = ErrorKind::Error.create(engine, realm, Utf16String::from_utf8(message));
+        error.upcast::<Object>().define_direct_property(
+            engine,
+            &PropertyKey::from_utf8("name"),
+            Value::from_string(PrimitiveString::create(
+                engine,
+                Utf16String::from_utf8("AbortError"),
+            )),
+            host_property_attributes(),
+        );
+        Value::from_object(error)
     }
 
     /// Formats a JavaScript value as a UTF-8 string.

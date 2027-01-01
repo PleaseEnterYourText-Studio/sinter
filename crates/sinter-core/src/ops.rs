@@ -25,6 +25,7 @@ use std::fmt;
 
 use sinter_libjs::api::{ErrorKind, Promise, Throw, ThrowCompletionOr, Utf16View, Value, Vm};
 
+use crate::abort::AbortHandle;
 use crate::async_ops::{CompletionSender, PendingPromises};
 use crate::error::SinterError;
 use crate::state::OpState;
@@ -202,7 +203,9 @@ impl<'a> OpInvocation<'a> {
     /// The promise itself is returned to JavaScript by returning
     /// [`OpResult::Async`] with the same id. Call this from the op dispatch
     /// function before returning; settlement from another thread is done with
-    /// [`CompletionSender`].
+    /// [`CompletionSender`]. The promise cannot be cancelled; use
+    /// [`Self::create_cancellable_pending_promise`] when the work should be
+    /// abortable.
     ///
     /// # Errors
     ///
@@ -210,6 +213,23 @@ impl<'a> OpInvocation<'a> {
     /// runtime's pending-promise table is no longer available (for example,
     /// after the runtime has been dropped).
     pub fn create_pending_promise(&mut self) -> Result<u32, OpError> {
+        self.create_cancellable_pending_promise().map(|(id, _)| id)
+    }
+
+    /// Creates a pending promise plus an [`AbortHandle`], returning both.
+    ///
+    /// Aborting the handle (from the owning thread, a worker thread, or
+    /// [`Self::abort_pending`]) makes the next
+    /// `RuntimeCore::poll_event_loop` reject the promise with an `AbortError`
+    /// and removes it from the pending table; a completion that arrives for
+    /// the aborted id afterwards is ignored. Give a clone of the handle to
+    /// the worker performing the async work so it can poll
+    /// [`AbortHandle::is_aborted`] and stop early.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::create_pending_promise`].
+    pub fn create_cancellable_pending_promise(&mut self) -> Result<(u32, AbortHandle), OpError> {
         let realm = self
             .vm
             .current_realm()
@@ -220,7 +240,22 @@ impl<'a> OpInvocation<'a> {
             ));
         };
         let promise = Promise::create(self.vm, realm);
-        Ok(pending.register(promise))
+        let handle = AbortHandle::new();
+        let id = pending.register(promise, Some(handle.clone()));
+        Ok((id, handle))
+    }
+
+    /// Marks the pending promise `promise_id` as aborted.
+    ///
+    /// Returns `true` when a pending, cancellable promise existed. Rejection
+    /// with an `AbortError` happens on the owning thread during the next
+    /// `poll_event_loop` (call this from a synchronous op so a JS-side
+    /// controller can cancel an in-flight async op).
+    #[must_use]
+    pub fn abort_pending(&mut self, promise_id: u32) -> bool {
+        self.pending
+            .as_deref()
+            .is_some_and(|pending| pending.abort(promise_id))
     }
 
     /// Handle for settling promises created by this (or any) async op later,

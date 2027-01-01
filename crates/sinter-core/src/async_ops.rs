@@ -2,12 +2,18 @@
 //!
 //! An async op creates a pending promise with
 //! [`OpInvocation::create_pending_promise`](crate::OpInvocation::create_pending_promise)
-//! and returns [`OpResult::Async`](crate::OpResult::Async). Completion happens
-//! later, possibly from a worker thread, through a [`CompletionSender`]:
+//! (or the cancellable variant) and returns [`OpResult::Async`](crate::OpResult::Async).
+//! Completion happens later, possibly from a worker thread, through a
+//! [`CompletionSender`]:
 //!
 //! * the sender is `Send + Clone` and carries only plain Rust data
 //!   ([`CompletionValue`] / [`CompletionError`]), never a GC handle;
-//! * messages queue in a channel drained by
+//! * messages queue in a **bounded** channel. `fulfill`/`reject` block when
+//!   the queue is full (backpressure: the producer slows down instead of the
+//!   runtime growing without bound) and are therefore only safe off the
+//!   owning thread; `try_fulfill`/`try_reject` never block and return
+//!   [`CompletionSendError::Full`] instead;
+//! * messages are drained by
 //!   [`RuntimeCore::poll_event_loop`](crate::RuntimeCore::poll_event_loop) on
 //!   the owning thread, which settles the promise and drains microtasks.
 //!
@@ -19,9 +25,19 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::sync::mpsc::{self, Receiver, Sender};
 
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use sinter_libjs::api::{CellRoot, Gc, Promise, Value};
+
+use crate::abort::AbortHandle;
+
+/// Capacity of the completion channel of one runtime.
+///
+/// Bounded so a producer that outpaces the owning thread applies backpressure
+/// instead of growing memory without limit. The value comfortably exceeds one
+/// poll's timer budget (the event loop fires at most 1024 timers per poll),
+/// so normal poll loops drain a full queue in a single pass.
+const COMPLETION_CHANNEL_CAPACITY: usize = 1024;
 
 /// Plain JavaScript-visible value that a worker thread may send back to an
 /// async op's promise.
@@ -54,6 +70,9 @@ pub enum CompletionError {
     Range(String),
     /// Reject with a generic `Error`.
     Message(String),
+    /// Reject with an `AbortError` (for example because the operation was
+    /// cancelled and the worker observed it before completing).
+    Abort(String),
 }
 
 impl CompletionError {
@@ -71,6 +90,11 @@ impl CompletionError {
     pub fn message(message: impl Into<String>) -> Self {
         Self::Message(message.into())
     }
+
+    /// Creates an `AbortError` rejection.
+    pub fn abort(message: impl Into<String>) -> Self {
+        Self::Abort(message.into())
+    }
 }
 
 /// One completion message drained by the owning thread.
@@ -80,10 +104,34 @@ pub(crate) struct OpCompletion {
     pub(crate) result: Result<CompletionValue, CompletionError>,
 }
 
-/// Failure while sending a completion (the runtime was dropped).
+/// Failure while sending a completion.
+///
+/// `Full` is the backpressure signal: the queue has reached its capacity and
+/// the sender should retry later (or slow down). `Closed` means the runtime
+/// was dropped and no completion will ever be read again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("runtime completion channel is closed")]
-pub struct CompletionSendError;
+pub enum CompletionSendError {
+    /// The runtime has been dropped; its receiver is gone.
+    #[error("runtime completion channel is closed")]
+    Closed,
+    /// The bounded queue is full; retry after the owning thread polled.
+    #[error("runtime completion channel is full")]
+    Full,
+}
+
+impl CompletionSendError {
+    /// Whether the failure was a full queue (as opposed to a closed channel).
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// Whether the channel is closed for good (the runtime was dropped).
+    #[must_use]
+    pub const fn is_closed(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
+}
 
 /// `Send + Clone` handle used by async ops (or worker threads) to settle a
 /// pending promise.
@@ -99,12 +147,15 @@ impl CompletionSender {
 
     /// Resolves `promise_id` with `value`.
     ///
-    /// The promise settles on the owning thread during the next
-    /// `poll_event_loop`; calling this method never touches the engine.
+    /// Blocks while the bounded queue is full (backpressure), so this is only
+    /// safe off the owning thread; on the owning thread use
+    /// [`Self::try_fulfill`]. The promise settles during the next
+    /// `poll_event_loop`.
     ///
     /// # Errors
     ///
-    /// Fails when the runtime has been dropped and its receiver is gone.
+    /// Fails with [`CompletionSendError::Closed`] when the runtime has been
+    /// dropped and its receiver is gone.
     pub fn fulfill(
         &self,
         promise_id: u32,
@@ -115,14 +166,18 @@ impl CompletionSender {
                 promise_id,
                 result: Ok(value),
             })
-            .map_err(|_| CompletionSendError)
+            .map_err(|_| CompletionSendError::Closed)
     }
 
     /// Rejects `promise_id` with `error`.
     ///
+    /// Blocking like [`Self::fulfill`]; prefer [`Self::try_reject`] on the
+    /// owning thread.
+    ///
     /// # Errors
     ///
-    /// Fails when the runtime has been dropped and its receiver is gone.
+    /// Fails with [`CompletionSendError::Closed`] when the runtime has been
+    /// dropped.
     pub fn reject(
         &self,
         promise_id: u32,
@@ -133,14 +188,67 @@ impl CompletionSender {
                 promise_id,
                 result: Err(error),
             })
-            .map_err(|_| CompletionSendError)
+            .map_err(|_| CompletionSendError::Closed)
     }
+
+    /// Non-blocking variant of [`Self::fulfill`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompletionSendError::Full`] when the bounded queue has
+    /// reached its capacity, and [`CompletionSendError::Closed`] when the
+    /// runtime has been dropped.
+    pub fn try_fulfill(
+        &self,
+        promise_id: u32,
+        value: CompletionValue,
+    ) -> Result<(), CompletionSendError> {
+        self.try_send(promise_id, Ok(value))
+    }
+
+    /// Non-blocking variant of [`Self::reject`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::try_fulfill`].
+    pub fn try_reject(
+        &self,
+        promise_id: u32,
+        error: CompletionError,
+    ) -> Result<(), CompletionSendError> {
+        self.try_send(promise_id, Err(error))
+    }
+
+    fn try_send(
+        &self,
+        promise_id: u32,
+        result: Result<CompletionValue, CompletionError>,
+    ) -> Result<(), CompletionSendError> {
+        match self.tx.try_send(OpCompletion { promise_id, result }) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(CompletionSendError::Full),
+            Err(TrySendError::Disconnected(_)) => Err(CompletionSendError::Closed),
+        }
+    }
+
+    /// Number of completions queued and not yet drained.
+    #[must_use]
+    pub fn queued_count(&self) -> usize {
+        self.tx.len()
+    }
+}
+
+/// One entry of the pending-promise table.
+pub(crate) struct PendingEntry {
+    pub(crate) root: CellRoot<Promise>,
+    /// Present when the op registered the promise as cancellable.
+    pub(crate) abort: Option<AbortHandle>,
 }
 
 /// Rooted promises waiting for a completion message.
 pub(crate) struct PendingPromises {
     next_id: u32,
-    entries: HashMap<u32, CellRoot<Promise>>,
+    entries: HashMap<u32, PendingEntry>,
 }
 
 impl PendingPromises {
@@ -152,12 +260,21 @@ impl PendingPromises {
     }
 
     /// Roots `promise` and returns its monotonically increasing id.
-    pub(crate) fn register(&mut self, promise: Gc<Promise>) -> u32 {
+    ///
+    /// Passing an [`AbortHandle`] makes the promise cancellable: aborting the
+    /// handle marks the entry for an `AbortError` rejection at the next poll.
+    pub(crate) fn register(&mut self, promise: Gc<Promise>, abort: Option<AbortHandle>) -> u32 {
         let id = self.next_id;
         self.next_id = id
             .checked_add(1)
             .expect("pending promise id space exhausted (more than u32::MAX async ops)");
-        self.entries.insert(id, CellRoot::new(promise));
+        self.entries.insert(
+            id,
+            PendingEntry {
+                root: CellRoot::new(promise),
+                abort,
+            },
+        );
         id
     }
 
@@ -165,13 +282,43 @@ impl PendingPromises {
     pub(crate) fn value_of(&self, id: u32) -> Option<Value> {
         self.entries
             .get(&id)
-            .map(|root| Value::from_object(root.cell()))
+            .map(|entry| Value::from_object(entry.root.cell()))
     }
 
     /// Removes and returns the root for `id`, releasing the table borrow
     /// before the caller settles the promise (which may run user code).
     pub(crate) fn take(&mut self, id: u32) -> Option<CellRoot<Promise>> {
-        self.entries.remove(&id)
+        self.entries.remove(&id).map(|entry| entry.root)
+    }
+
+    /// Marks the pending promise `id` as aborted.
+    ///
+    /// Returns `true` when a pending, cancellable entry existed. The entry
+    /// stays in the table; the owning thread rejects it with an `AbortError`
+    /// during the next `poll_event_loop`.
+    pub(crate) fn abort(&self, id: u32) -> bool {
+        match self.entries.get(&id).and_then(|entry| entry.abort.as_ref()) {
+            Some(handle) => {
+                handle.abort();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes every pending promise whose abort handle is set and returns
+    /// them for rejection on the owning thread.
+    pub(crate) fn take_aborted(&mut self) -> Vec<(u32, CellRoot<Promise>)> {
+        let aborted_ids: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.abort.as_ref().is_some_and(AbortHandle::is_aborted))
+            .map(|(id, _)| *id)
+            .collect();
+        aborted_ids
+            .into_iter()
+            .filter_map(|id| self.entries.remove(&id).map(|entry| (id, entry.root)))
+            .collect()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -182,14 +329,15 @@ impl PendingPromises {
 /// Shared handle stored by `RuntimeCore` and held weakly by op captures.
 pub(crate) type SharedPendingPromises = Rc<RefCell<PendingPromises>>;
 
-/// Creates the promise table and the completion channel used by one runtime.
+/// Creates the promise table and the bounded completion channel used by one
+/// runtime.
 pub(crate) fn create_channel() -> (
     SharedPendingPromises,
     CompletionSender,
     Receiver<OpCompletion>,
 ) {
     let pending: SharedPendingPromises = Rc::new(RefCell::new(PendingPromises::new()));
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::bounded(COMPLETION_CHANNEL_CAPACITY);
     (pending, CompletionSender::new(tx), rx)
 }
 
@@ -199,6 +347,78 @@ pub(crate) fn weak(pending: &SharedPendingPromises) -> Weak<RefCell<PendingPromi
 }
 
 /// Non-blocking receive used by the owning thread.
+///
+/// `Disconnected` is treated like `Empty` because crossbeam still yields
+/// queued messages after disconnect; `try_recv` only reports it once the
+/// queue is drained, which means there is nothing left to settle.
 pub(crate) fn try_recv(receiver: &Receiver<OpCompletion>) -> Option<OpCompletion> {
     receiver.try_recv().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_send_applies_backpressure_at_capacity() {
+        let (_pending, sender, rx) = create_channel();
+
+        // Fill exactly to capacity, then one more must be rejected as Full.
+        for id in 1..=(COMPLETION_CHANNEL_CAPACITY as u32) {
+            assert_eq!(
+                sender.try_fulfill(id, CompletionValue::Int(id as i32)),
+                Ok(()),
+                "id {id} should fit in the bounded queue"
+            );
+        }
+        let error = sender
+            .try_fulfill(0, CompletionValue::Undefined)
+            .expect_err("queue is full");
+        assert_eq!(error, CompletionSendError::Full);
+        assert!(error.is_full());
+        assert!(!error.is_closed());
+
+        // Draining frees capacity again.
+        let drained = std::iter::from_fn(|| try_recv(&rx)).count();
+        assert_eq!(drained, COMPLETION_CHANNEL_CAPACITY);
+        assert_eq!(sender.try_fulfill(0, CompletionValue::Undefined), Ok(()));
+    }
+
+    #[test]
+    fn closed_channel_reports_closed_for_both_send_kinds() {
+        let (_pending, sender, rx) = create_channel();
+        drop(rx);
+        assert_eq!(
+            sender.try_fulfill(1, CompletionValue::Undefined),
+            Err(CompletionSendError::Closed)
+        );
+        assert_eq!(
+            sender.reject(1, CompletionError::message("late")),
+            Err(CompletionSendError::Closed)
+        );
+        assert!(CompletionSendError::Closed.is_closed());
+        assert!(!CompletionSendError::Closed.is_full());
+    }
+
+    #[test]
+    fn blocking_send_carries_values_and_errors_in_order() {
+        let (_pending, sender, rx) = create_channel();
+        sender
+            .fulfill(7, CompletionValue::String("ok".to_owned()))
+            .expect("queue has room");
+        sender
+            .reject(9, CompletionError::Abort("cancelled".to_owned()))
+            .expect("queue has room");
+        assert_eq!(sender.queued_count(), 2);
+
+        let first = try_recv(&rx).expect("first message");
+        assert_eq!(first.promise_id, 7);
+        assert_eq!(first.result, Ok(CompletionValue::String("ok".to_owned())));
+        let second = try_recv(&rx).expect("second message");
+        assert_eq!(
+            second.result,
+            Err(CompletionError::Abort("cancelled".to_owned()))
+        );
+        assert!(try_recv(&rx).is_none());
+    }
 }

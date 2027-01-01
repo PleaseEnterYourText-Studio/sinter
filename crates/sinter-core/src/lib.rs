@@ -10,6 +10,8 @@
 //! * [`Extension`]: the dependency-inversion point through which upper crates
 //!   (`sinter-web`, `sinter-node-lite`, `sinter-ts`) contribute functionality
 //!   without `sinter-core` depending on them;
+//! * [`AbortHandle`]: the core cancellation primitive for cancellable async
+//!   ops (a JavaScript-visible `AbortController` will sit on this in Week 4);
 //! * [`EventLoop`]: host side of the engine's `schedule`/`cancel`/`wake`/
 //!   `unsupported` callback contract.
 //!
@@ -27,14 +29,29 @@
 //!
 //! # Current milestone
 //!
-//! Week-1 foundation: script evaluation, exception handling, sync ops with
-//! `OpState`, extensions and timer scheduling are implemented and tested.
-//! Promise-returning async ops, `AbortSignal` cancellation and the typed
-//! `bytes`/`deno_core`-style fast path are tracked in `docs/status.md`.
+//! Week-1 foundation (script evaluation, exceptions, sync ops, extensions,
+//! timers) and Week-2 core (async ops over a bounded completion channel with
+//! backpressure, `AbortHandle` cancellation of pending promises, rid-leak
+//! assertions) are implemented and tested. The typed `bytes`/`deno_core`-style
+//! fast path and a JS-visible `AbortController` are tracked in
+//! `docs/status.md`.
+//!
+//! # Backpressure and cancellation contract
+//!
+//! The async-op completion channel is bounded: off-thread producers use the
+//! blocking [`CompletionSender::fulfill`]/[`CompletionSender::reject`] to apply
+//! backpressure, while code running on the owning thread (including op
+//! dispatch) must use the non-blocking `try_fulfill`/`try_reject` and treat
+//! [`CompletionSendError::Full`] as a retry-later signal. Pending promises
+//! created with
+//! [`OpInvocation::create_cancellable_pending_promise`](ops::OpInvocation::create_cancellable_pending_promise)
+//! can be aborted; the next [`RuntimeCore::poll_event_loop`] rejects them with
+//! an `AbortError`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+mod abort;
 mod async_ops;
 mod error;
 mod event_loop;
@@ -43,6 +60,7 @@ mod ops;
 mod runtime;
 mod state;
 
+pub use abort::AbortHandle;
 pub use async_ops::{CompletionError, CompletionSendError, CompletionSender, CompletionValue};
 pub use error::SinterError;
 pub use event_loop::{EventLoop, PollReport};

@@ -59,6 +59,10 @@ pub struct PollReport {
     /// this poll. Set by `RuntimeCore::poll_event_loop`; `EventLoop::poll`
     /// leaves it at zero.
     pub promises_settled: usize,
+    /// Number of pending async-op promises rejected with an `AbortError`
+    /// because their abort handle was triggered before this poll. Set by
+    /// `RuntimeCore::poll_event_loop`; `EventLoop::poll` leaves it at zero.
+    pub promises_aborted: usize,
 }
 
 impl PollReport {
@@ -69,6 +73,7 @@ impl PollReport {
             && self.events_dispatched == 0
             && !self.woken
             && self.promises_settled == 0
+            && self.promises_aborted == 0
     }
 }
 
