@@ -642,6 +642,11 @@ impl RuntimeCore {
         &self.event_loop
     }
 
+    /// The realm cell, for crate-internal engine helpers (module execution).
+    pub(crate) fn realm_cell(&self) -> Gc<Realm> {
+        self.realm.cell()
+    }
+
     /// Borrows the underlying engine VM as a low-level escape hatch.
     ///
     /// # Safety contract (documentation only)

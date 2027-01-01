@@ -73,6 +73,26 @@ pub enum SinterError {
     /// that the host refused to normalize.
     #[error("invalid UTF-16 in JavaScript string")]
     InvalidUtf16,
+
+    /// A host module graph passed to `RuntimeCore::eval_module_graph` is
+    /// malformed (empty, out-of-range indices, duplicate filenames, or
+    /// dependency lists that do not match the edges and builtin entries).
+    #[error("invalid module graph: {message}")]
+    InvalidModuleGraph {
+        /// What is wrong with the graph.
+        message: String,
+    },
+
+    /// Loading, linking or evaluating a module failed.
+    #[error("module '{filename}' failed to {phase}: {message}")]
+    Module {
+        /// Filename of the module associated with the failure.
+        filename: String,
+        /// Lifecycle phase: `"load"`, `"link"` or `"evaluate"`.
+        phase: &'static str,
+        /// Formatted JavaScript exception or diagnostic message.
+        message: String,
+    },
 }
 
 impl SinterError {

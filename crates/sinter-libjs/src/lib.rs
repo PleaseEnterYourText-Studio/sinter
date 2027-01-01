@@ -34,6 +34,9 @@ pub use libjs_sys_upstream::ak;
 /// The pinned engine embedding API (`libjs_sys::libjs_rust::api`).
 pub mod api {
     pub use libjs_sys_upstream::libjs_rust::api::*;
+    /// `HostLoadImportedModule` hook type: the engine's API module does not
+    /// re-export the alias itself, only the payload/referrer types it uses.
+    pub use libjs_sys_upstream::libjs_rust::interpreter::vm::HostLoadImportedModule;
 }
 
 /// Raw host-callback ABI (`libjs_sys::ffi`).

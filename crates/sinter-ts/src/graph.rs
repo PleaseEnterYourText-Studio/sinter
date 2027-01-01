@@ -99,13 +99,13 @@ impl Loader {
             root: root.into(),
             options,
             resolver: Resolver::new(ResolveOptions {
-                // ESM conditions first, CJS `require` for normalized edges.
-                condition_names: vec![
-                    "node".to_owned(),
-                    "import".into(),
-                    "require".into(),
-                    "default".into(),
-                ],
+                // ESM-only module execution: the `require` condition is
+                // deliberately absent, so a package whose `exports` lists
+                // `require` before `import` still resolves to its ESM entry
+                // instead of its CJS build (`exports` keys are matched in
+                // object order). Resolution is not part of the compile cache
+                // key, so this does not require a PIPELINE_VERSION bump.
+                condition_names: vec!["node".to_owned(), "import".into(), "default".into()],
                 extensions: SOURCE_EXTENSIONS.iter().map(|s| (*s).to_owned()).collect(),
                 // `builtin_modules: false` keeps the resolver away from
                 // builtins entirely; `node:*` is rejected earlier by policy.

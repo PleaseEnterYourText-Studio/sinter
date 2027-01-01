@@ -57,6 +57,7 @@ mod async_ops;
 mod error;
 mod event_loop;
 mod extension;
+mod module;
 mod ops;
 mod runtime;
 mod state;
@@ -66,6 +67,7 @@ pub use async_ops::{CompletionError, CompletionSendError, CompletionSender, Comp
 pub use error::SinterError;
 pub use event_loop::{EventLoop, PollReport};
 pub use extension::Extension;
+pub use module::{BuiltinModules, HostModule, HostModuleGraph};
 pub use ops::{OpDescriptor, OpDispatch, OpError, OpInvocation, OpRegistry, OpResult};
 pub use runtime::{RuntimeCore, RuntimeOptions};
 pub use state::OpState;
