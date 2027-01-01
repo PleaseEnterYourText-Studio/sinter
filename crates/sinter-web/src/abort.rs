@@ -34,12 +34,14 @@ use sinter_core::{
 pub const LAST_DEFERRED_PROMISE_ID: &str = "web.last_deferred_promise_id";
 
 /// Bootstrap scripts, concatenated at compile time. Order matters: the
-/// abort bootstrap installs the `web` namespace that the headers bootstrap
-/// extends, and `URL`/`Headers` must exist before any later fetch bootstrap.
+/// abort bootstrap installs the `web` namespace that the later scripts
+/// extend, and `URL`/`URLSearchParams` plus `Headers` must exist before the
+/// request bootstrap builds `Request`/`Response` on top of them.
 const BOOTSTRAP: &str = concat!(
     include_str!("abort_bootstrap.js"),
     include_str!("url_bootstrap.js"),
     include_str!("headers_bootstrap.js"),
+    include_str!("request_bootstrap.js"),
 );
 
 fn op_new_abort_controller(

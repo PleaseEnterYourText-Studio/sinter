@@ -6,7 +6,7 @@
 //! resource drop ordering. Node/Bun compatibility experiments belong to the
 //! separate `sinter-node-lite` crate, not here.
 //!
-//! # Implemented today (Week 4 Step 1)
+//! # Implemented today (Week 4 Steps 1, 2a and 2b)
 //!
 //! [`WebExtension`] installs a JS-visible [`AbortController`]/`AbortSignal`
 //! wired to the core [`sinter_core::AbortHandle`] primitive:
@@ -24,6 +24,21 @@
 //!   controller rejects that promise with an `AbortError` at the next
 //!   `poll_event_loop` (first settlement wins).
 //!
+//! Step 2a adds the parsed-URL and header primitives:
+//!
+//! * `URL`/`URLSearchParams` keep an `url::Url` in `OpState` (see `url.rs`);
+//!   every getter, setter and search-param operation is a thin sync op, so
+//!   the `url` crate stays the single parser/serializer;
+//! * `Headers` is pure JS over an array of lower-cased `[name, value]` pairs
+//!   with Fetch-Standard normalization, sorted/combined iteration and the
+//!   request/response guards that `fetch` will rely on.
+//!
+//! Step 2b adds `Request`/`Response` (`request_bootstrap.js`), pure JS on top
+//! of the three primitives above: method normalization, dictionary/enum
+//! validation, guarded header copies, string and `URLSearchParams` bodies with
+//! the spec's automatic content types, the body mixin (`text()`/`json()`), and
+//! `Response.json`/`Response.redirect`/`Response.error`.
+//!
 //! # Known boundaries (documented, not bugs)
 //!
 //! * A *native-side* abort (a worker or other `AbortHandle` clone aborting
@@ -34,6 +49,11 @@
 //!   with the core `AbortError`. Closing the JS event gap is future work.
 //! * `reason` lives on the JS side only; a native abort therefore surfaces
 //!   as the default `AbortError` when re-thrown via `throwIfAborted()`.
+//! * There is no base URL in the runtime yet, so `new Request(relative)` fails
+//!   with the same `TypeError` as an unparseable absolute URL.
+//! * Bodies are single strings: `ArrayBuffer`/`TypedArray`/`Blob`/`FormData`
+//!   bodies and the `body` `ReadableStream` wait for the bytes bridge, so the
+//!   body mixin offers `text()`/`json()` only.
 
 #![warn(missing_docs)]
 
