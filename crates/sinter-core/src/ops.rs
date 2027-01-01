@@ -20,8 +20,10 @@
 //!   settles the promise when a completion message is drained by
 //!   `poll_event_loop`, then drains microtasks.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::time::Instant;
 
 use sinter_libjs::ak::Utf16String;
 use sinter_libjs::api::{
@@ -33,6 +35,7 @@ use sinter_libjs::api::{
 use crate::abort::AbortHandle;
 use crate::async_ops::{CompletionSender, PendingPromises};
 use crate::error::SinterError;
+use crate::metrics::RuntimeMetrics;
 use crate::state::OpState;
 
 /// Maximum byte length accepted by [`OpInvocation::arg_bytes`].
@@ -211,6 +214,9 @@ pub struct OpInvocation<'a> {
     name: &'static str,
     pending: Option<&'a mut PendingPromises>,
     completions: &'a CompletionSender,
+    /// Shared task-level metrics (single-threaded, owning thread only) used to
+    /// record boundary marshalling copies for `RuntimeMetrics::op_marshal`.
+    metrics: Option<&'a RefCell<RuntimeMetrics>>,
 }
 
 impl<'a> OpInvocation<'a> {
@@ -220,12 +226,23 @@ impl<'a> OpInvocation<'a> {
         name: &'static str,
         pending: Option<&'a mut PendingPromises>,
         completions: &'a CompletionSender,
+        metrics: Option<&'a RefCell<RuntimeMetrics>>,
     ) -> Self {
         Self {
             vm,
             name,
             pending,
             completions,
+            metrics,
+        }
+    }
+
+    /// Records marshalling time into `RuntimeMetrics::op_marshal`.
+    fn record_marshal(&self, started: Instant) {
+        if let Some(metrics) = self.metrics
+            && let Ok(mut metrics) = metrics.try_borrow_mut()
+        {
+            metrics.op_marshal += started.elapsed();
         }
     }
 
@@ -461,11 +478,13 @@ impl<'a> OpInvocation<'a> {
                 self.name
             )));
         }
+        let marshal_start = Instant::now();
         let mut bytes = vec![0u8; length];
         if length > 0 {
             view.viewed_array_buffer()
                 .copy_to(view.byte_offset(), &mut bytes);
         }
+        self.record_marshal(marshal_start);
         Ok(Some(bytes))
     }
 
@@ -485,9 +504,11 @@ impl<'a> OpInvocation<'a> {
             .vm
             .current_realm()
             .ok_or_else(|| OpError::internal("no current realm for a bytes result"))?;
+        let marshal_start = Instant::now();
         let view = Uint8Array::create(self.vm, realm, bytes.len())
             .map_err(|_| OpError::internal("failed to allocate a Uint8Array result"))?;
         view.viewed_array_buffer().overwrite(0, bytes);
+        self.record_marshal(marshal_start);
         Ok(Value::from_object(view.upcast::<Object>()))
     }
 }

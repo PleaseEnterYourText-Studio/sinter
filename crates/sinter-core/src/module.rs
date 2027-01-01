@@ -65,6 +65,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::time::Instant;
 
 use sinter_libjs::ak::{Utf16FlyString, Utf16String};
 use sinter_libjs::api::{
@@ -711,9 +712,11 @@ fn evaluate_loaded(
 
     // 1. Load requested modules (the hook completes every request synchronously).
     {
+        let call_start = Instant::now();
         let vm = core.engine_vm();
         let capability = entry.load_requested_modules(vm, ForeignCellSlot::empty());
         let promise = promise_of(capability);
+        core.record_js_eval(call_start.elapsed());
         match promise.state() {
             PromiseState::Fulfilled => {}
             PromiseState::Rejected => {
@@ -732,8 +735,11 @@ fn evaluate_loaded(
 
     // 2. Link.
     {
+        let call_start = Instant::now();
         let vm = core.engine_vm();
-        if let Err(throw) = entry.link(vm) {
+        let result = entry.link(vm);
+        core.record_js_eval(call_start.elapsed());
+        if let Err(throw) = result {
             let message = format_exception(vm, throw.value());
             return Err(module_error(&entry_filename, "link", message));
         }
@@ -741,8 +747,11 @@ fn evaluate_loaded(
 
     // 3. Evaluate; poll until the top-level promise settles (handles TLA).
     let capability = {
+        let call_start = Instant::now();
         let vm = core.engine_vm();
-        match entry.evaluate(vm) {
+        let result = entry.evaluate(vm);
+        core.record_js_eval(call_start.elapsed());
+        match result {
             Ok(capability) => capability,
             Err(throw) => {
                 let message = format_exception(vm, throw.value());

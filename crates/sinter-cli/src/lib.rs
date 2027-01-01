@@ -18,9 +18,12 @@
 //! worker is spawned (the engine freezes it when the first VM is created) and
 //! every worker receives the same [`sinter_core::RuntimeOptions`].
 //!
-//! `--metrics` prints one JSON object to stdout with the lifecycle timings:
-//! `resolve_transpile_ms` (main-thread `Loader::load`), and the sums over
-//! workers of `init_bootstrap_ms`, `execute_poll_ms` and `teardown_reclaim_ms`.
+//! `--metrics` prints one JSON object to stdout with both metric layers kept
+//! separate: `lifecycle` (`resolve_transpile_ms` from the main-thread
+//! `Loader::load`, plus the sums over workers of `init_bootstrap_ms`,
+//! `execute_poll_ms`, `teardown_reclaim_ms`), `runtime` (summed task-level
+//! `queue_wait_ms`, `op_marshal_ms`, `js_eval_ms`, `microtask_drain_ms`) and
+//! `rss_kb` (process RSS after the workers join).
 
 #![warn(missing_docs)]
 

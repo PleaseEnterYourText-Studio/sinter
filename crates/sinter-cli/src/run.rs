@@ -30,7 +30,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use sinter_core::{
-    BuiltinModules, HostModule, HostModuleGraph, JitMode, RuntimeCore, RuntimeOptions, SinterError,
+    BuiltinModules, HostModule, HostModuleGraph, JitMode, RuntimeCore, RuntimeMetrics,
+    RuntimeOptions, SinterError,
 };
 use sinter_node_lite::NodeLiteExtension;
 use sinter_ts::{Loader, LoaderError, ModuleGraph, TsOptions};
@@ -108,6 +109,9 @@ pub struct WorkerReport {
     pub execute_poll: Duration,
     /// Dropping the runtime (realm context, roots, VM detach, event loop).
     pub teardown_reclaim: Duration,
+    /// Task-level `RuntimeMetrics` accumulated by this worker's runtime
+    /// (queue_wait / op_marshal / js_eval / microtask_drain).
+    pub runtime_metrics: RuntimeMetrics,
 }
 
 /// Aggregated run report (`RunReport` layer).
@@ -123,24 +127,58 @@ pub struct RunReport {
     pub execute_poll: Duration,
     /// Sum of all workers' `teardown_reclaim` durations.
     pub teardown_reclaim: Duration,
+    /// Sum of all workers' task-level `RuntimeMetrics` (same phase names as
+    /// `RuntimeCore::metrics`, kept separate from the lifecycle durations).
+    pub runtime_metrics: RuntimeMetrics,
+    /// Process resident set size (kB) sampled after all workers joined, read
+    /// from `/proc/self/status` on Linux; `None` when unavailable.
+    pub rss_kb: Option<u64>,
     /// Per-worker breakdown in worker-index order.
     pub per_worker: Vec<WorkerReport>,
 }
 
 /// Formats a run report as a single-line JSON object (used by `--metrics`).
 ///
-/// Durations are wall-clock milliseconds with microsecond precision. The shape
-/// is intentionally flat and stable so scripts can consume it.
+/// The two metric layers stay in separate groups with distinct names:
+///
+/// * `lifecycle` — the `RunReport` wall-clock phases:
+///   `resolve_transpile_ms`, `init_bootstrap_ms`, `execute_poll_ms`,
+///   `teardown_reclaim_ms` (the three worker phases are summed over workers);
+/// * `runtime` — summed task-level `RuntimeMetrics`:
+///   `queue_wait_ms`, `op_marshal_ms`, `js_eval_ms`, `microtask_drain_ms`;
+/// * `rss_kb` — process RSS sampled after the workers joined (`null` when
+///   unavailable).
+///
+/// All durations are milliseconds with sub-microsecond precision.
 #[must_use]
 pub fn report_json(report: &RunReport) -> String {
     let body = serde_json::json!({
         "workers": report.workers,
-        "resolve_transpile_ms": millis(report.resolve_transpile),
-        "init_bootstrap_ms": millis(report.init_bootstrap),
-        "execute_poll_ms": millis(report.execute_poll),
-        "teardown_reclaim_ms": millis(report.teardown_reclaim),
+        "lifecycle": {
+            "resolve_transpile_ms": millis(report.resolve_transpile),
+            "init_bootstrap_ms": millis(report.init_bootstrap),
+            "execute_poll_ms": millis(report.execute_poll),
+            "teardown_reclaim_ms": millis(report.teardown_reclaim),
+        },
+        "runtime": {
+            "queue_wait_ms": millis(report.runtime_metrics.queue_wait),
+            "op_marshal_ms": millis(report.runtime_metrics.op_marshal),
+            "js_eval_ms": millis(report.runtime_metrics.js_eval),
+            "microtask_drain_ms": millis(report.runtime_metrics.microtask_drain),
+        },
+        "rss_kb": report.rss_kb,
     });
     body.to_string()
+}
+
+/// Process resident set size in kB, read from `/proc/self/status` on Linux.
+fn process_rss_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix("VmRSS:")?;
+        let value = rest.split_whitespace().next()?;
+        value.parse().ok()
+    })
 }
 
 fn millis(duration: Duration) -> f64 {
@@ -213,12 +251,19 @@ pub fn run(args: &RunArgs) -> Result<RunReport, CliError> {
         init_bootstrap: Duration::ZERO,
         execute_poll: Duration::ZERO,
         teardown_reclaim: Duration::ZERO,
+        runtime_metrics: RuntimeMetrics::default(),
+        rss_kb: process_rss_kb(),
         per_worker: reports,
     };
     for worker in &report.per_worker {
         report.init_bootstrap += worker.init_bootstrap;
         report.execute_poll += worker.execute_poll;
         report.teardown_reclaim += worker.teardown_reclaim;
+        let metrics = &worker.runtime_metrics;
+        report.runtime_metrics.queue_wait += metrics.queue_wait;
+        report.runtime_metrics.op_marshal += metrics.op_marshal;
+        report.runtime_metrics.js_eval += metrics.js_eval;
+        report.runtime_metrics.microtask_drain += metrics.microtask_drain;
     }
     Ok(report)
 }
@@ -283,6 +328,7 @@ fn worker_main(
     let execute_start = Instant::now();
     let outcome = execute_graph(&mut core, graph);
     let execute_poll = execute_start.elapsed();
+    let runtime_metrics = core.take_metrics();
 
     let teardown_start = Instant::now();
     drop(core);
@@ -294,6 +340,7 @@ fn worker_main(
         init_bootstrap,
         execute_poll,
         teardown_reclaim,
+        runtime_metrics,
     })
 }
 

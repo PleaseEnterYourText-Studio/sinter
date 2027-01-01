@@ -389,10 +389,35 @@ fn report_json_exposes_the_lifecycle_phases() {
         "teardown_reclaim_ms",
     ] {
         assert!(
-            value[key].as_f64().is_some_and(|millis| millis >= 0.0),
-            "missing/non-numeric {key}: {value}"
+            value["lifecycle"][key]
+                .as_f64()
+                .is_some_and(|millis| millis >= 0.0),
+            "missing/non-numeric lifecycle.{key}: {value}"
         );
     }
+    for key in [
+        "queue_wait_ms",
+        "op_marshal_ms",
+        "js_eval_ms",
+        "microtask_drain_ms",
+    ] {
+        assert!(
+            value["runtime"][key]
+                .as_f64()
+                .is_some_and(|millis| millis >= 0.0),
+            "missing/non-numeric runtime.{key}: {value}"
+        );
+    }
+    assert!(
+        value["runtime"]["js_eval_ms"]
+            .as_f64()
+            .is_some_and(|millis| millis > 0.0),
+        "expected runtime.js_eval_ms > 0 for a module entry: {value}"
+    );
+    assert!(
+        value["rss_kb"].is_u64() || value["rss_kb"].is_null(),
+        "unexpected rss_kb: {value}"
+    );
 }
 
 // --------------------------------------------------------- binary tests ----
@@ -420,7 +445,8 @@ fn binary_runs_entry_and_prints_metrics() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("metrics JSON");
     assert_eq!(value["workers"], serde_json::json!(1));
-    assert!(value["execute_poll_ms"].as_f64().is_some());
+    assert!(value["lifecycle"]["execute_poll_ms"].as_f64().is_some());
+    assert!(value["runtime"]["js_eval_ms"].as_f64().is_some());
 }
 
 #[test]

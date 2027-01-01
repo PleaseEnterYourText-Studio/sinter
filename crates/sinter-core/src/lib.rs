@@ -60,6 +60,7 @@ mod async_ops;
 mod error;
 mod event_loop;
 mod extension;
+mod metrics;
 mod module;
 mod ops;
 mod runtime;
@@ -70,6 +71,7 @@ pub use async_ops::{CompletionError, CompletionSendError, CompletionSender, Comp
 pub use error::SinterError;
 pub use event_loop::{EventLoop, PollReport};
 pub use extension::Extension;
+pub use metrics::RuntimeMetrics;
 pub use module::{BuiltinModules, HostModule, HostModuleGraph};
 pub use ops::{
     MAX_SYNC_OP_BYTES, OpDescriptor, OpDispatch, OpError, OpInvocation, OpRegistry, OpResult,

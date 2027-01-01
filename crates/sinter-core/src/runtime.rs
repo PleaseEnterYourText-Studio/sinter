@@ -24,6 +24,7 @@
 use crossbeam_channel::Receiver;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use sinter_libjs::LibJsVm;
 use sinter_libjs::ak::{Utf16FlyString, Utf16String};
@@ -40,6 +41,7 @@ use crate::async_ops::{
 use crate::error::SinterError;
 use crate::event_loop::{EventLoop, PollReport};
 use crate::extension::Extension;
+use crate::metrics::RuntimeMetrics;
 use crate::ops::{OpDescriptor, OpDispatch, OpError, OpInvocation, OpRegistry, OpResult};
 use crate::state::OpState;
 
@@ -91,6 +93,7 @@ struct OpCapture {
     state: Rc<RefCell<OpState>>,
     pending: Weak<RefCell<PendingPromises>>,
     completions: CompletionSender,
+    metrics: Rc<RefCell<RuntimeMetrics>>,
 }
 
 // SAFETY: `OpCapture` reaches no GC cells; it contains only Rust-side data.
@@ -130,6 +133,7 @@ impl OpCapture {
                 self.name,
                 pending_guard.as_deref_mut(),
                 &self.completions,
+                Some(self.metrics.as_ref()),
             );
             (self.dispatch)(&mut state, &mut invocation)
         };
@@ -183,6 +187,11 @@ pub struct RuntimeCore {
     completion_rx: Receiver<OpCompletion>,
     vm: LibJsVm,
     event_loop: Box<EventLoop>,
+    /// Task-level timing counters (`RuntimeMetrics`), shared with op captures
+    /// so marshalling copies can record their cost. Single-threaded
+    /// (`RefCell`), no atomics; dropped after the event loop and holds no GC
+    /// handles.
+    metrics: Rc<RefCell<RuntimeMetrics>>,
 }
 
 impl RuntimeCore {
@@ -241,6 +250,7 @@ impl RuntimeCore {
             completion_rx,
             vm,
             event_loop,
+            metrics: Rc::new(RefCell::new(RuntimeMetrics::default())),
         })
     }
 
@@ -352,6 +362,7 @@ impl RuntimeCore {
                 state: Rc::clone(&self.op_state),
                 pending: async_ops::weak(&self.pending),
                 completions: self.completion_tx.clone(),
+                metrics: Rc::clone(&self.metrics),
             };
             let js_name = Utf16FlyString::from_utf8(descriptor.name);
             let function = NativeFunction::create_with_name(
@@ -381,12 +392,14 @@ impl RuntimeCore {
     /// Returns [`SinterError::Parse`] for syntax errors and
     /// [`SinterError::Exception`] for an uncaught JavaScript exception.
     pub fn eval_script(&mut self, filename: &str, source: &str) -> Result<Value, SinterError> {
+        let eval_start = Instant::now();
         let engine = self.vm.vm();
         let realm = self.realm.cell();
         let source_utf16 = Utf16String::from_utf8(source);
         let script = match Script::parse_with_filename(engine, &source_utf16, realm, filename) {
             Ok(script) => script,
             Err(errors) => {
+                self.record_js_eval(eval_start.elapsed());
                 let message = errors
                     .iter()
                     .map(ToString::to_string)
@@ -401,7 +414,9 @@ impl RuntimeCore {
         // Root the script across evaluation: running it may allocate and
         // trigger GC before the first bytecode reads it.
         let script_root = CellRoot::new(script);
-        match engine.run_script(script_root.cell(), None) {
+        let result = engine.run_script(script_root.cell(), None);
+        self.record_js_eval(eval_start.elapsed());
+        match result {
             Ok(value) => {
                 drop(script_root);
                 self.drain_microtasks();
@@ -416,7 +431,9 @@ impl RuntimeCore {
     /// Called automatically at the end of [`eval_script`](Self::eval_script)
     /// and [`poll_event_loop`](Self::poll_event_loop).
     pub fn drain_microtasks(&mut self) {
+        let start = Instant::now();
         self.vm.vm().run_queued_promise_jobs();
+        self.record_microtask_drain(start.elapsed());
     }
 
     /// Settles completed async ops, reaps aborted pending promises (rejecting
@@ -429,7 +446,9 @@ impl RuntimeCore {
     pub fn poll_event_loop(&mut self) -> PollReport {
         let aborted = self.reap_aborted();
         let settled = self.drain_completions();
+        let poll_start = Instant::now();
         let mut report = self.event_loop.poll();
+        self.record_microtask_drain(poll_start.elapsed());
         report.promises_settled = settled;
         report.promises_aborted = aborted;
         self.drain_microtasks();
@@ -476,6 +495,10 @@ impl RuntimeCore {
     fn drain_completions(&mut self) -> usize {
         let mut settled = 0;
         while let Some(completion) = async_ops::try_recv(&self.completion_rx) {
+            if let Some(queued_at) = completion.queued_at {
+                let waited = queued_at.elapsed();
+                self.record_metric(|metrics| metrics.queue_wait += waited);
+            }
             if self.settle_completion(completion) {
                 settled += 1;
             }
@@ -511,7 +534,9 @@ impl RuntimeCore {
     /// `Promise::resolve` (a thenable's `then`) cannot reenter the table; the
     /// root stays alive on this stack frame until settling finishes.
     fn settle_completion(&mut self, completion: OpCompletion) -> bool {
-        let OpCompletion { promise_id, result } = completion;
+        let OpCompletion {
+            promise_id, result, ..
+        } = completion;
         let root = match self.pending.try_borrow_mut() {
             Ok(mut pending) => pending.take(promise_id),
             Err(_) => None,
@@ -521,13 +546,21 @@ impl RuntimeCore {
         };
         let engine = self.vm.vm();
         let promise = root.cell();
+        let marshal_start = Instant::now();
         match result {
             Ok(value) => match completion_value_to_value(engine, self.realm.cell(), value) {
-                Ok(value) => promise.resolve(engine, value),
-                Err(throw) => promise.reject(engine, throw.value()),
+                Ok(value) => {
+                    self.record_op_marshal(marshal_start.elapsed());
+                    promise.resolve(engine, value);
+                }
+                Err(throw) => {
+                    self.record_op_marshal(marshal_start.elapsed());
+                    promise.reject(engine, throw.value());
+                }
             },
             Err(error) => {
                 let reason = self.completion_error_to_value(engine, error);
+                self.record_op_marshal(marshal_start.elapsed());
                 promise.reject(engine, reason);
             }
         }
@@ -616,6 +649,44 @@ impl RuntimeCore {
     /// Fails with [`SinterError::OpStateBorrowed`] when the table is borrowed.
     pub fn resource_count(&self) -> Result<usize, SinterError> {
         self.with_op_state(|state| state.len())
+    }
+
+    /// Snapshot of the task-level timing counters (`RuntimeMetrics`).
+    ///
+    /// Counters accumulate on the owning thread until
+    /// [`Self::take_metrics`] resets them; they hold no GC handles.
+    #[must_use]
+    pub fn metrics(&self) -> RuntimeMetrics {
+        *self.metrics.borrow()
+    }
+
+    /// Returns the accumulated task-level timing counters and resets them to
+    /// zero.
+    pub fn take_metrics(&mut self) -> RuntimeMetrics {
+        std::mem::take(&mut *self.metrics.borrow_mut())
+    }
+
+    /// Adds `duration` to one counter without panicking on reentrant access.
+    fn record_metric(&self, update: impl FnOnce(&mut RuntimeMetrics)) {
+        if let Ok(mut metrics) = self.metrics.try_borrow_mut() {
+            update(&mut metrics);
+        }
+    }
+
+    /// Records `duration` as JavaScript evaluation time (used by `eval_script`
+    /// and the module executor).
+    pub(crate) fn record_js_eval(&self, duration: Duration) {
+        self.record_metric(|metrics| metrics.js_eval += duration);
+    }
+
+    /// Records `duration` as op-boundary marshalling time.
+    fn record_op_marshal(&self, duration: Duration) {
+        self.record_metric(|metrics| metrics.op_marshal += duration);
+    }
+
+    /// Records `duration` as microtask/event-loop polling time.
+    fn record_microtask_drain(&self, duration: Duration) {
+        self.record_metric(|metrics| metrics.microtask_drain += duration);
     }
 
     /// Registered ops.

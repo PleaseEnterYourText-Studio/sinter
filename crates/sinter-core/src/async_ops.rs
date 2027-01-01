@@ -121,6 +121,19 @@ impl CompletionError {
 pub(crate) struct OpCompletion {
     pub(crate) promise_id: u32,
     pub(crate) result: Result<CompletionValue, CompletionError>,
+    /// When the message was enqueued; used by `RuntimeMetrics::queue_wait`
+    /// (`poll_event_loop` subtracts this from the drain time).
+    pub(crate) queued_at: Option<std::time::Instant>,
+}
+
+impl OpCompletion {
+    fn new(promise_id: u32, result: Result<CompletionValue, CompletionError>) -> Self {
+        Self {
+            promise_id,
+            result,
+            queued_at: Some(std::time::Instant::now()),
+        }
+    }
 }
 
 /// Failure while sending a completion.
@@ -274,7 +287,7 @@ impl CompletionSender {
         promise_id: u32,
         result: Result<CompletionValue, CompletionError>,
     ) -> Result<(), CompletionSendError> {
-        match self.tx.try_send(OpCompletion { promise_id, result }) {
+        match self.tx.try_send(OpCompletion::new(promise_id, result)) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(CompletionSendError::Full),
             Err(TrySendError::Disconnected(_)) => Err(CompletionSendError::Closed),
@@ -289,14 +302,14 @@ impl CompletionSender {
         result: Result<CompletionValue, CompletionError>,
     ) -> Result<(), CompletionSendError> {
         if self.is_owner_thread() {
-            return match self.tx.try_send(OpCompletion { promise_id, result }) {
+            return match self.tx.try_send(OpCompletion::new(promise_id, result)) {
                 Ok(()) => Ok(()),
                 Err(TrySendError::Full(_)) => Err(CompletionSendError::OwnerThread),
                 Err(TrySendError::Disconnected(_)) => Err(CompletionSendError::Closed),
             };
         }
         self.tx
-            .send(OpCompletion { promise_id, result })
+            .send(OpCompletion::new(promise_id, result))
             .map_err(|_| CompletionSendError::Closed)
     }
 
