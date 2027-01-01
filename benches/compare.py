@@ -1,0 +1,698 @@
+#!/usr/bin/env python3
+"""Week 6 four-way benchmark driver for sinter.
+
+Runs the SAME pure-ESM workload (``benches/workload/route_handler.mjs``) on:
+
+* ``sinter run --workers 1 --jit off --metrics``
+* ``sinter run --workers 1 --jit on  --metrics``
+* Node.js 22 (``node``)
+* Bun (reported as ``N/A (not installed)`` when missing)
+
+No third-party Python packages and no Rust benchmark framework are used:
+everything is the standard library plus the existing ``sinter --metrics``
+two-layer JSON (``lifecycle`` + ``runtime`` + ``rss_peak_kb``).
+
+Measurements per sample (one fresh process run):
+
+* **cold start**: wall-clock from process spawn to exit, measured by Python;
+* **request latency**: per-iteration latency measured inside the shared JS
+  workload (``Date.now()``, 1 ms resolution) and POSTed back to the local
+  bench server, pooled across samples for p50/p99/p999;
+* **peak RSS**: ``rss_peak_kb`` from ``sinter --metrics`` (``VmHWM``) for
+  sinter, ``process.resourceUsage().maxRSS`` (reported by the workload) for
+  Node/Bun;
+* **two-layer metrics**: per-sample ``lifecycle.*_ms`` and ``runtime.*_ms``
+  from ``sinter --metrics`` (median across samples, raw rows kept in JSON).
+
+The local HTTP server (``GET /io`` = JSON payload, ``POST /report`` = timing
+report) is the simulated I/O target for both runtimes. Percentiles use the
+nearest-rank method over ``samples`` values for cold start and over
+``samples * iterations`` values for request latency.
+
+Usage:
+    python3 benches/compare.py
+    python3 benches/compare.py --samples 12 --iterations 50 --warmup 2
+    python3 benches/compare.py --json-out benches/results/latest.json
+
+Environment:
+    SINTER_BIN                 override the sinter binary path
+    CARGO_TARGET_DIR           used for the default binary path
+    SINTER_BENCH_TIMEOUT_SEC   per-process timeout (default 60 s)
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import http.server
+import json
+import math
+import os
+import platform
+import shutil
+import socketserver
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKLOAD = ROOT / "benches" / "workload" / "route_handler.mjs"
+DEFAULT_JSON_OUT = ROOT / "benches" / "results" / "latest.json"
+
+REQUEST_ITEM_COUNT = 64
+RESPONSE_ITEM_COUNT = 32
+REQUEST_SUM = 6112
+RESPONSE_SUM = 1024
+
+
+def build_response_body() -> bytes:
+    """Deterministic /io JSON body; mirrors route_handler.mjs validation."""
+    items = [
+        {
+            "id": i,
+            "name": f"item-{i}",
+            "amount": i * 2 + 1,
+            "unit": "ms",
+        }
+        for i in range(RESPONSE_ITEM_COUNT)
+    ]
+    return json.dumps({"ok": True, "items": items}, separators=(",", ":")).encode()
+
+
+RESPONSE_BODY = build_response_body()
+
+
+class BenchState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.io_requests = 0
+        self.reports: dict[str, list[dict]] = {}
+
+    def add_io_request(self) -> None:
+        with self.lock:
+            self.io_requests += 1
+
+    def io_count(self) -> int:
+        with self.lock:
+            return self.io_requests
+
+    def clear_reports(self, label: str) -> None:
+        with self.lock:
+            self.reports[label] = []
+
+    def add_report(self, label: str, report: dict) -> None:
+        with self.lock:
+            self.reports.setdefault(label, []).append(report)
+
+    def take_reports(self, label: str) -> list[dict]:
+        with self.lock:
+            return list(self.reports.get(label, []))
+
+
+class BenchHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "SinterBench/1.0"
+    # Avoid Nagle + delayed-ACK coupling: headers and body are written as
+    # separate small writes, which otherwise adds ~40 ms per response.
+    disable_nagle_algorithm = True
+
+    def log_message(self, *args):  # noqa: D401 - silence access logs
+        return
+
+    def _send(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if self.request_version == "HTTP/1.1":
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path != "/io":
+            self._send(404, b"not found", "text/plain")
+            return
+        self.server.state.add_io_request()
+        self._send(200, RESPONSE_BODY, "application/json")
+
+    def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path != "/report":
+            self._send(404, b"not found", "text/plain")
+            return
+        query = urllib.parse.parse_qs(parsed.query)
+        label = query.get("label", [""])[0]
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        try:
+            report = json.loads(raw)
+        except json.JSONDecodeError as error:
+            self._send(400, f"bad report: {error}".encode(), "text/plain")
+            return
+        if not isinstance(report, dict) or not label:
+            self._send(400, b"bad report/label", "text/plain")
+            return
+        report["label"] = label
+        self.server.state.add_report(label, report)
+        self._send(200, b"ok", "text/plain")
+
+
+class BenchServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, state: BenchState) -> None:
+        self.state = state
+        super().__init__(address, BenchHandler)
+
+
+class WorkloadError(RuntimeError):
+    pass
+
+
+def percentile(values: list[float], p: float) -> float | None:
+    """Nearest-rank percentile (checksum-verified over sorted values)."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return round(float(ordered[0]), 3)
+    rank = math.ceil((p / 100.0) * len(ordered))
+    index = min(max(rank - 1, 0), len(ordered) - 1)
+    return round(float(ordered[index]), 3)
+
+
+def summarize(values: list[float], unit: str = "ms") -> dict:
+    values = [float(v) for v in values if v is not None]
+    if not values:
+        return {"count": 0}
+    return {
+        "count": len(values),
+        "unit": unit,
+        "min": round(min(values), 3),
+        "p50": percentile(values, 50),
+        "p99": percentile(values, 99),
+        "p999": percentile(values, 999),
+        "max": round(max(values), 3),
+        "mean": round(statistics.fmean(values), 3),
+    }
+
+
+def locate_sinter() -> Path:
+    override = os.environ.get("SINTER_BIN")
+    if override:
+        path = Path(override)
+        if not path.is_file():
+            raise WorkloadError(f"SINTER_BIN is not a file: {path}")
+        return path
+    target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if target_dir:
+        path = Path(target_dir) / "debug" / "sinter"
+    else:
+        path = ROOT / "target" / "debug" / "sinter"
+    if path.is_file():
+        return path
+    print(f"==> building sinter-cli (no binary at {path})", flush=True)
+    subprocess.run(
+        ["cargo", "build", "--locked", "-p", "sinter-cli", "--bin", "sinter"],
+        cwd=ROOT,
+        check=True,
+    )
+    if not path.is_file():
+        raise WorkloadError(f"sinter binary still missing at {path}")
+    return path
+
+
+def tool_version(command: list[str]) -> str | None:
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    text = (completed.stdout or completed.stderr).strip().splitlines()
+    return text[0].strip() if text else None
+
+
+def write_entry(workdir: Path, name: str, io_url: str, report_url: str, label: str, iterations: int) -> Path:
+    entry = workdir / f"entry_{name}.mjs"
+    module_path = WORKLOAD.as_posix()
+    entry.write_text(
+        "import { runRoute } from "
+        + json.dumps(module_path)
+        + ";\n"
+        + "await runRoute("
+        + json.dumps(io_url)
+        + ", "
+        + json.dumps(report_url)
+        + ", "
+        + json.dumps(label)
+        + ", "
+        + str(iterations)
+        + ");\n",
+        encoding="utf-8",
+    )
+    return entry
+
+
+def run_once(
+    command: list[str],
+    *,
+    state: BenchState,
+    label: str,
+    timeout_sec: float,
+) -> tuple[float, str, str]:
+    if not WORKLOAD.is_file():
+        raise WorkloadError(f"workload missing: {WORKLOAD}")
+    started = time.perf_counter()
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise WorkloadError(f"{label}: timed out after {timeout_sec}s: {command}") from error
+    wall_ms = (time.perf_counter() - started) * 1000.0
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise WorkloadError(
+            f"{label}: exit {completed.returncode}: {detail[:800]}"
+        )
+    return wall_ms, completed.stdout, completed.stderr
+
+
+def collect_runtime(
+    *,
+    label: str,
+    command: list[str],
+    state: BenchState,
+    samples: int,
+    iterations: int,
+    warmup: int,
+    timeout_sec: float,
+    is_sinter: bool,
+) -> dict:
+    # Warm-up runs: validate the workload/command, discard timings and reports.
+    state.clear_reports(label)
+    for _ in range(warmup):
+        run_once(command, state=state, label=label, timeout_sec=timeout_sec)
+    # A warm-up report is expected for every warm-up process too.
+    warmup_reports = state.take_reports(label)
+    if len(warmup_reports) != warmup:
+        raise WorkloadError(
+            f"{label}: expected {warmup} warm-up reports, got {len(warmup_reports)}"
+        )
+
+    state.clear_reports(label)
+    io_before = state.io_count()
+    wall_samples: list[float] = []
+    metrics_samples: list[dict] = []
+    rss_samples: list[float] = []
+    request_latencies: list[float] = []
+    expected_checksum = (REQUEST_SUM + RESPONSE_SUM) * iterations
+
+    for index in range(samples):
+        wall_ms, stdout, stderr = run_once(
+            command, state=state, label=label, timeout_sec=timeout_sec
+        )
+        wall_samples.append(wall_ms)
+        if is_sinter:
+            try:
+                metrics = json.loads(stdout)
+            except json.JSONDecodeError as error:
+                raise WorkloadError(
+                    f"{label}: sample {index} stdout is not metrics JSON: {stdout[:400]}"
+                ) from error
+            for group in ("lifecycle", "runtime"):
+                if not isinstance(metrics.get(group), dict):
+                    raise WorkloadError(f"{label}: metrics missing {group}: {metrics}")
+            metrics_samples.append(metrics)
+            rss = metrics.get("rss_peak_kb")
+            if isinstance(rss, (int, float)) and rss > 0:
+                rss_samples.append(float(rss))
+        elif stderr.strip():
+            raise WorkloadError(f"{label}: unexpected stderr: {stderr[:400]}")
+
+    reports = state.take_reports(label)
+    if len(reports) != samples:
+        raise WorkloadError(
+            f"{label}: expected {samples} reports, got {len(reports)}"
+        )
+    io_delta = state.io_count() - io_before
+    expected_io = samples * iterations
+    if io_delta != expected_io:
+        raise WorkloadError(
+            f"{label}: expected {expected_io} /io requests, saw {io_delta}"
+        )
+
+    for report in reports:
+        if report.get("iterations") != iterations or report.get("completed") != iterations:
+            raise WorkloadError(f"{label}: incomplete report {report.get('completed')}/{iterations}")
+        if report.get("checksum") != expected_checksum:
+            raise WorkloadError(
+                f"{label}: checksum {report.get('checksum')} != {expected_checksum}"
+            )
+        latencies = report.get("latencies")
+        if not isinstance(latencies, list) or len(latencies) != iterations:
+            raise WorkloadError(f"{label}: report latencies malformed")
+        request_latencies.extend(float(value) for value in latencies)
+        if not is_sinter:
+            rss = report.get("rss_kb")
+            if isinstance(rss, (int, float)) and rss > 0:
+                rss_samples.append(float(rss))
+
+    result = {
+        "status": "ok",
+        "command": command,
+        "samples": samples,
+        "iterations": iterations,
+        "warmup": warmup,
+        "requests_verified": io_delta,
+        "cold_start_ms": summarize(wall_samples),
+        "request_latency_ms": summarize(request_latencies),
+        "rss_peak_kb": {
+            "count": len(rss_samples),
+            "p50": round(percentile(rss_samples, 50), 3) if rss_samples else None,
+            "max": round(max(rss_samples), 3) if rss_samples else None,
+        },
+        "raw": {
+            "cold_start_samples_ms": [round(v, 3) for v in wall_samples],
+            "rss_samples_kb": rss_samples,
+            "request_latencies_ms": [round(v, 3) for v in request_latencies],
+        },
+    }
+
+    if is_sinter:
+        lifecycle_phases = (
+            "resolve_transpile_ms",
+            "init_bootstrap_ms",
+            "execute_poll_ms",
+            "teardown_reclaim_ms",
+        )
+        runtime_phases = (
+            "queue_wait_ms",
+            "op_marshal_ms",
+            "js_eval_ms",
+            "microtask_drain_ms",
+        )
+        lifecycle = {phase: [] for phase in lifecycle_phases}
+        runtime = {phase: [] for phase in runtime_phases}
+        for sample in metrics_samples:
+            for phase in lifecycle_phases:
+                lifecycle[phase].append(float(sample["lifecycle"].get(phase, 0.0)))
+            for phase in runtime_phases:
+                runtime[phase].append(float(sample["runtime"].get(phase, 0.0)))
+        result["lifecycle_median_ms"] = {
+            phase: round(statistics.median(values), 4)
+            for phase, values in lifecycle.items()
+        }
+        result["runtime_median_ms"] = {
+            phase: round(statistics.median(values), 4)
+            for phase, values in runtime.items()
+        }
+        result["raw"]["metrics_samples"] = metrics_samples
+
+    return result
+
+
+def format_metric(value, digits: int = 2) -> str:
+    if value is None:
+        return "N/A"
+    if isinstance(value, (int, float)):
+        return f"{value:.{digits}f}"
+    return str(value)
+
+
+def print_summary(result: dict) -> None:
+    labels = list(result["runtimes"].keys())
+    print()
+    print(
+        "Runtime matrix "
+        f"(workers={result['workload']['workers']}, "
+        f"samples={result['workload']['samples']}, "
+        f"iterations={result['workload']['iterations']}, "
+        f"warmup={result['workload']['warmup']})"
+    )
+    header = ["metric"] + labels
+    rows: list[list[str]] = []
+
+    def add_row(name: str, getter) -> None:
+        row = [name]
+        for label in labels:
+            entry = result["runtimes"][label]
+            if entry.get("status") != "ok":
+                row.append(entry.get("reason", "N/A"))
+            else:
+                row.append(getter(entry))
+        rows.append(row)
+
+    for percentile_name in ("p50", "p99", "p999"):
+        add_row(
+            f"cold start {percentile_name} (ms)",
+            lambda entry, key=percentile_name: format_metric(entry["cold_start_ms"].get(key), 1),
+        )
+    for percentile_name in ("p50", "p99", "p999"):
+        add_row(
+            f"request latency {percentile_name} (ms)",
+            lambda entry, key=percentile_name: format_metric(
+                entry["request_latency_ms"].get(key)
+            ),
+        )
+    add_row(
+        "peak RSS p50 (kB)",
+        lambda entry: format_metric(entry["rss_peak_kb"].get("p50"), 0),
+    )
+    add_row(
+        "peak RSS max (kB)",
+        lambda entry: format_metric(entry["rss_peak_kb"].get("max"), 0),
+    )
+    for phase in (
+        "resolve_transpile_ms",
+        "init_bootstrap_ms",
+        "execute_poll_ms",
+        "teardown_reclaim_ms",
+    ):
+        add_row(
+            f"lifecycle {phase} median",
+            lambda entry, key=phase: format_metric(
+                (entry.get("lifecycle_median_ms") or {}).get(key), 3
+            ),
+        )
+    for phase in (
+        "queue_wait_ms",
+        "op_marshal_ms",
+        "js_eval_ms",
+        "microtask_drain_ms",
+    ):
+        add_row(
+            f"runtime {phase} median",
+            lambda entry, key=phase: format_metric(
+                (entry.get("runtime_median_ms") or {}).get(key), 3
+            ),
+        )
+    add_row(
+        "requests verified",
+        lambda entry: str(entry.get("requests_verified", "N/A")),
+    )
+
+    widths = [max(len(str(row[col])) for row in ([header] + rows)) for col in range(len(header))]
+    widths[0] = max(widths[0], 24)
+
+    def render(row: list[str]) -> str:
+        return "  ".join(str(cell).ljust(widths[i]) for i, cell in enumerate(row)).rstrip()
+
+    print(render(header))
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print(render(row))
+    print()
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Week 6 sinter four-way benchmark")
+    parser.add_argument("--samples", type=int, default=12, help="measured runs per runtime (default 12)")
+    parser.add_argument("--iterations", type=int, default=50, help="workload rounds per run (default 50)")
+    parser.add_argument("--warmup", type=int, default=2, help="discarded warm-up runs per runtime (default 2)")
+    parser.add_argument("--workers", type=int, default=1, help="sinter --workers (default 1)")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=float(os.environ.get("SINTER_BENCH_TIMEOUT_SEC", "60")),
+        help="per-process timeout in seconds (default 60)",
+    )
+    parser.add_argument(
+        "--json-out",
+        default=str(DEFAULT_JSON_OUT),
+        help="raw JSON report path (default benches/results/latest.json)",
+    )
+    args = parser.parse_args(argv)
+    if args.samples < 1 or args.iterations < 1 or args.warmup < 0 or args.workers < 1:
+        parser.error("--samples/--iterations/--workers must be >= 1 and --warmup >= 0")
+    if args.timeout <= 0:
+        parser.error("--timeout must be > 0")
+    return args
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    state = BenchState()
+    server = BenchServer(("127.0.0.1", 0), state)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    io_url = base_url + "/io"
+    report_url = base_url + "/report"
+
+    result: dict = {
+        "schema": "sinter-bench-v1",
+        "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "host": {
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "cpu_count": os.cpu_count(),
+            "python": platform.python_version(),
+        },
+        "workload": {
+            "module": "benches/workload/route_handler.mjs",
+            "workers": args.workers,
+            "samples": args.samples,
+            "iterations": args.iterations,
+            "warmup": args.warmup,
+            "request_latency_clock": "Date.now (1 ms resolution, in-workload)",
+            "percentile_method": "nearest-rank",
+            "percentile_note": (
+                "cold start percentiles are over `samples` runs; request latency "
+                "percentiles are over `samples * iterations` requests"
+            ),
+            "io": {
+                "server": "python http.server ThreadingHTTPServer (127.0.0.1)",
+                "round_trip": "fetch GET /io + JSON parse/validate (request 64 items, response 32 items)",
+                "report": "fetch POST /report (per-iteration latencies, RSS)",
+            },
+        },
+        "runtimes": {},
+    }
+
+    try:
+        sinter_bin = locate_sinter()
+        node_bin = shutil.which("node")
+        node_version = tool_version([node_bin, "--version"]) if node_bin else None
+        bun_bin = shutil.which("bun")
+        bun_version = tool_version([bun_bin, "--version"]) if bun_bin else None
+        result["host"]["sinter_bin"] = str(sinter_bin)
+        result["host"]["node"] = node_version
+        result["host"]["bun"] = bun_version
+
+        with tempfile.TemporaryDirectory(prefix="sinter-bench-") as tmp:
+            workdir = Path(tmp)
+
+            for jit_mode in ("off", "on"):
+                label = f"sinter-jit-{jit_mode}"
+                print(f"==> {label}: {args.samples} samples x {args.iterations} iterations", flush=True)
+                entry = write_entry(
+                    workdir, label, io_url, report_url, label, args.iterations
+                )
+                command = [
+                    str(sinter_bin),
+                    "run",
+                    "--workers",
+                    str(args.workers),
+                    "--jit",
+                    jit_mode,
+                    "--metrics",
+                    str(entry),
+                ]
+                result["runtimes"][label] = collect_runtime(
+                    label=label,
+                    command=command,
+                    state=state,
+                    samples=args.samples,
+                    iterations=args.iterations,
+                    warmup=args.warmup,
+                    timeout_sec=args.timeout,
+                    is_sinter=True,
+                )
+
+            if node_bin and node_version:
+                label = f"node-{node_version.lstrip('v')}"
+                print(f"==> {label}: {args.samples} samples x {args.iterations} iterations", flush=True)
+                entry = write_entry(
+                    workdir, label, io_url, report_url, label, args.iterations
+                )
+                command = [node_bin, str(entry)]
+                result["runtimes"][label] = collect_runtime(
+                    label=label,
+                    command=command,
+                    state=state,
+                    samples=args.samples,
+                    iterations=args.iterations,
+                    warmup=args.warmup,
+                    timeout_sec=args.timeout,
+                    is_sinter=False,
+                )
+            else:
+                result["runtimes"]["node"] = {
+                    "status": "unavailable",
+                    "reason": "N/A (not installed)",
+                }
+
+            if bun_bin and bun_version:
+                label = f"bun-{bun_version.lstrip('v')}"
+                print(f"==> {label}: {args.samples} samples x {args.iterations} iterations", flush=True)
+                entry = write_entry(
+                    workdir, label, io_url, report_url, label, args.iterations
+                )
+                command = [bun_bin, "run", str(entry)]
+                result["runtimes"][label] = collect_runtime(
+                    label=label,
+                    command=command,
+                    state=state,
+                    samples=args.samples,
+                    iterations=args.iterations,
+                    warmup=args.warmup,
+                    timeout_sec=args.timeout,
+                    is_sinter=False,
+                )
+            else:
+                result["runtimes"]["bun"] = {
+                    "status": "unavailable",
+                    "reason": "N/A (not installed)",
+                }
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=5)
+
+    out_path = Path(args.json_out)
+    if not out_path.is_absolute():
+        out_path = Path.cwd() / out_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+    print_summary(result)
+    print(f"raw JSON: {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)
