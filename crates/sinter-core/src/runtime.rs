@@ -21,7 +21,7 @@
 //! VM. The field declaration order in [`RuntimeCore`] encodes the required drop
 //! order; do not reorder fields without re-checking `Drop`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -153,6 +153,10 @@ struct OpCapture {
     pending: Weak<RefCell<PendingPromises>>,
     completions: CompletionSender,
     metrics: Rc<RefCell<RuntimeMetrics>>,
+    /// Cleared when the extension registration that created this capture is
+    /// rolled back, so a bootstrap script that smuggled the native function
+    /// into a global cannot invoke an unregistered op afterwards.
+    active: Rc<Cell<bool>>,
 }
 
 // SAFETY: `OpCapture` reaches no GC cells; it contains only Rust-side data.
@@ -162,6 +166,13 @@ unsafe impl Trace for OpCapture {
 
 impl OpCapture {
     fn invoke(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        if !self.active.get() {
+            return OpError::internal(format!(
+                "op `{}` is not registered (extension registration was rolled back)",
+                self.name
+            ))
+            .into_throw(vm);
+        }
         let mut state = match self.state.try_borrow_mut() {
             Ok(state) => state,
             Err(_) => {
@@ -333,8 +344,17 @@ impl RuntimeCore {
     /// temporary namespace, so a bootstrap script cannot see ops from earlier
     /// extensions (their closures already captured them).
     ///
-    /// A failing `bootstrap_js` still leaves the op registry changed (gap
-    /// `#6`): callers should treat the runtime as uninitialized and drop it.
+    /// Registration is transactional: if any step after the op names are
+    /// validated fails — a `bootstrap_js` throw or parse error, an `on_init`
+    /// panic, or a `bootstrap_js` op throwing — the runtime is restored to
+    /// its state before the call. Ops registered by this attempt are removed
+    /// from the registry (their names become registrable again), native
+    /// functions handed out during bootstrap are invalidated, and resources
+    /// or extension values written to [`OpState`] by `on_init`/bootstrap are
+    /// dropped again (entries that existed before the call and were removed
+    /// or replaced during it are not restored, because ownership already
+    /// moved to the code that removed them). A panic is resumed after
+    /// rollback.
     ///
     /// # Errors
     ///
@@ -357,36 +377,73 @@ impl RuntimeCore {
             indices.first().copied(),
             (first_new < self.ops.len()).then_some(first_new)
         );
+        let active = Rc::new(Cell::new(true));
 
-        let result = (|| -> Result<(), SinterError> {
-            if !indices.is_empty() {
-                self.install_ops_namespace();
-                self.bind_ops(first_new..self.ops.len());
-            }
+        // Everything fallible runs behind one rollback boundary;
+        // `catch_unwind` extends the boundary to panics from `on_init` or
+        // from an op invoked by the bootstrap script so the runtime is
+        // restored before the panic resumes.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), SinterError> {
+                if !indices.is_empty() {
+                    self.install_ops_namespace();
+                    self.bind_ops(first_new..self.ops.len(), &active);
+                }
 
-            {
-                let mut state = self
-                    .op_state
-                    .try_borrow_mut()
-                    .map_err(|_| SinterError::OpStateBorrowed)?;
-                extension.on_init(&mut state);
-            }
+                {
+                    let mut state = self
+                        .op_state
+                        .try_borrow_mut()
+                        .map_err(|_| SinterError::OpStateBorrowed)?;
+                    state.begin_transaction();
+                    extension.on_init(&mut state);
+                }
 
-            let bootstrap = extension.bootstrap_js();
-            if !bootstrap.is_empty() {
-                let filename = format!("<bootstrap:{}>", extension.name());
-                self.eval_script(&filename, bootstrap)?;
-            }
-            Ok(())
-        })();
+                let bootstrap = extension.bootstrap_js();
+                if !bootstrap.is_empty() {
+                    let filename = format!("<bootstrap:{}>", extension.name());
+                    self.eval_script(&filename, bootstrap)?;
+                }
+                Ok(())
+            },
+        ));
 
         // Always remove the host namespace: no raw-op handle may survive
         // bootstrap, and a failed registration must not leave one behind.
         self.remove_ops_namespace();
-        result?;
 
-        self.extension_names.push(name);
-        Ok(())
+        match outcome {
+            Ok(Ok(())) => {
+                // The state borrow taken for `on_init` was released before
+                // `bootstrap_js` ran and cannot outlive the closure.
+                self.op_state
+                    .try_borrow_mut()
+                    .expect("op state borrow is released after extension registration")
+                    .commit_transaction();
+                self.extension_names.push(name);
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                self.rollback_extension_registration(first_new, &active);
+                Err(error)
+            }
+            Err(payload) => {
+                self.rollback_extension_registration(first_new, &active);
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
+    /// Undoes a failed [`Self::register_extension`] attempt: invalidates the
+    /// native functions bound for the attempt, drops resources and extension
+    /// values written since the transaction began, and restores the op
+    /// registry to `first_new`.
+    fn rollback_extension_registration(&mut self, first_new: usize, active: &Rc<Cell<bool>>) {
+        active.set(false);
+        if let Ok(mut state) = self.op_state.try_borrow_mut() {
+            state.rollback_transaction();
+        }
+        self.ops.rollback_to(first_new);
     }
 
     /// Installs a temporary `globalThis.Deno.core.ops` namespace containing
@@ -443,8 +500,9 @@ impl RuntimeCore {
     }
 
     /// Installs native functions for the ops in `range` under the temporary
-    /// `Deno.core.ops` object.
-    fn bind_ops(&self, range: std::ops::Range<usize>) {
+    /// `Deno.core.ops` object, sharing `active` so rollback can invalidate
+    /// them.
+    fn bind_ops(&self, range: std::ops::Range<usize>, active: &Rc<Cell<bool>>) {
         let engine = self.vm.vm();
         let realm = self.realm.cell();
         let ops_object = self
@@ -464,6 +522,7 @@ impl RuntimeCore {
                 pending: async_ops::weak(&self.pending),
                 completions: self.completion_tx.clone(),
                 metrics: Rc::clone(&self.metrics),
+                active: Rc::clone(active),
             };
             let js_name = Utf16FlyString::from_utf8(descriptor.name);
             let function = NativeFunction::create_with_name(

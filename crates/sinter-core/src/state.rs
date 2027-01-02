@@ -27,6 +27,19 @@ pub struct OpState {
     next_rid: u32,
     resources: HashMap<u32, Box<dyn Any>>,
     extensions: HashMap<&'static str, Box<dyn Any>>,
+    /// Bookkeeping for an in-flight extension registration (see
+    /// [`Self::begin_transaction`]); `None` outside a transaction.
+    transaction_created: Option<TransactionCreated>,
+}
+
+/// Entries written while a registration transaction is active.
+///
+/// Only the keys are recorded, not the values: rollback removes the entries
+/// from the live maps so each value is dropped exactly once.
+#[derive(Default)]
+struct TransactionCreated {
+    resources: Vec<u32>,
+    extensions: Vec<&'static str>,
 }
 
 impl OpState {
@@ -37,6 +50,46 @@ impl OpState {
             next_rid: 1,
             resources: HashMap::new(),
             extensions: HashMap::new(),
+            transaction_created: None,
+        }
+    }
+
+    /// Starts recording resources and extensions created from now on so a
+    /// failed extension registration can drop them again.
+    ///
+    /// See [`Self::rollback_transaction`] for what rollback does and does not
+    /// restore.
+    pub(crate) fn begin_transaction(&mut self) {
+        debug_assert!(
+            self.transaction_created.is_none(),
+            "registration transactions are not nested"
+        );
+        self.transaction_created = Some(TransactionCreated::default());
+    }
+
+    /// Keeps everything created since [`Self::begin_transaction`] and ends
+    /// the transaction.
+    pub(crate) fn commit_transaction(&mut self) {
+        self.transaction_created = None;
+    }
+
+    /// Drops every resource and extension created since
+    /// [`Self::begin_transaction`] and ends the transaction.
+    ///
+    /// Resources are dropped before extensions, matching [`Drop`]. Entries
+    /// that existed before the transaction and were removed or replaced while
+    /// it ran are not restored — ownership of those values already moved to
+    /// the caller that removed them — and in-place mutations through
+    /// [`Self::get_mut`] / [`Self::extension_mut`] are not undone.
+    pub(crate) fn rollback_transaction(&mut self) {
+        let Some(created) = self.transaction_created.take() else {
+            return;
+        };
+        for rid in created.resources {
+            self.resources.remove(&rid);
+        }
+        for name in created.extensions {
+            self.extensions.remove(&name);
         }
     }
 
@@ -57,6 +110,9 @@ impl OpState {
             .checked_add(1)
             .expect("OpState rid space exhausted (more than u32::MAX resources)");
         self.resources.insert(rid, Box::new(value));
+        if let Some(created) = &mut self.transaction_created {
+            created.resources.push(rid);
+        }
         rid
     }
 
@@ -127,6 +183,11 @@ impl OpState {
     /// returning any previous value.
     pub fn set_extension<T: 'static>(&mut self, name: &'static str, value: T) -> Option<T> {
         let previous = self.extensions.insert(name, Box::new(value));
+        if previous.is_none()
+            && let Some(created) = &mut self.transaction_created
+        {
+            created.extensions.push(name);
+        }
         previous.and_then(|boxed| boxed.downcast::<T>().ok().map(|value| *value))
     }
 
@@ -250,5 +311,63 @@ mod tests {
         assert_eq!(previous, Some(8));
         assert!(state.remove_extension("counter"));
         assert!(!state.remove_extension("counter"));
+    }
+
+    #[test]
+    fn transaction_rollback_drops_created_entries_once_and_keeps_prior_state() {
+        struct Tracked(Rc<Cell<u32>>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let mut state = OpState::new();
+        let baseline = state.put(Tracked(Rc::clone(&drops)));
+        let _ = state.set_extension("pre_existing", 1u32);
+
+        state.begin_transaction();
+        let created_rid = state.put(Tracked(Rc::clone(&drops)));
+        let _ = state.set_extension("created", 2u32);
+        assert_eq!(drops.get(), 0);
+        state.rollback_transaction();
+
+        // Only the resource created inside the transaction was dropped.
+        assert_eq!(drops.get(), 1);
+        assert!(!state.contains(created_rid));
+        assert!(state.contains(baseline));
+        assert!(state.extension::<u32>("created").is_none());
+        assert_eq!(state.extension::<u32>("pre_existing"), Some(&1));
+        // Resource ids stay monotonic across rollback: the rolled-back rid is
+        // never handed out again.
+        assert!(state.put(0u32) > created_rid);
+    }
+
+    #[test]
+    fn transaction_commit_keeps_created_entries() {
+        struct Tracked(Rc<Cell<u32>>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let mut state = OpState::new();
+        state.begin_transaction();
+        let rid = state.put(Tracked(Rc::clone(&drops)));
+        let _ = state.set_extension("committed", 7u32);
+        state.commit_transaction();
+
+        assert_eq!(drops.get(), 0);
+        assert!(state.contains(rid));
+        assert_eq!(state.extension::<u32>("committed"), Some(&7));
+        // Rolling back after commit is a no-op.
+        state.rollback_transaction();
+        assert!(state.contains(rid));
+        assert_eq!(drops.get(), 0);
+        drop(state);
+        assert_eq!(drops.get(), 1);
     }
 }

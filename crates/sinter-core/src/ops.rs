@@ -625,6 +625,28 @@ impl OpRegistry {
         Ok(indices)
     }
 
+    /// Removes every op registered at or after `len`, restoring the registry
+    /// to the state it had when [`Self::len`] returned `len`.
+    ///
+    /// Used to roll back a failed extension registration. The monotonic op
+    /// indices of earlier entries are unchanged; names removed here become
+    /// registrable again.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` is greater than the current op count, which would
+    /// indicate a caller bug rather than a runtime condition.
+    pub fn rollback_to(&mut self, len: usize) {
+        assert!(
+            len <= self.descriptors.len(),
+            "rollback_to({len}) exceeds registered op count {}",
+            self.descriptors.len()
+        );
+        for descriptor in self.descriptors.drain(len..) {
+            self.index.remove(descriptor.name);
+        }
+    }
+
     /// Looks up an op by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&OpDescriptor> {
@@ -706,5 +728,46 @@ mod tests {
         let err = registry.register(OpDescriptor::sync("", noop)).unwrap_err();
         assert!(matches!(err, SinterError::EmptyOpName));
         assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn rollback_to_removes_tail_ops_and_frees_their_names() {
+        let mut registry = OpRegistry::new();
+        registry
+            .register(OpDescriptor::sync("op_keep", noop))
+            .unwrap();
+        let added = registry
+            .register_all([
+                OpDescriptor::sync("op_cancel", noop),
+                OpDescriptor::sync("op_retry", noop),
+            ])
+            .unwrap();
+        assert_eq!(added, vec![1, 2]);
+        assert_eq!(registry.len(), 3);
+
+        registry.rollback_to(1);
+        assert_eq!(registry.len(), 1);
+        assert!(registry.get("op_keep").is_some());
+        assert!(registry.get("op_cancel").is_none());
+        assert!(registry.get("op_retry").is_none());
+        assert!(registry.get_by_index(1).is_none());
+
+        // Names from the rolled-back batch can be registered again and get
+        // the next sequential index.
+        let again = registry
+            .register_all([
+                OpDescriptor::sync("op_cancel", noop),
+                OpDescriptor::sync("op_retry", noop),
+            ])
+            .unwrap();
+        assert_eq!(again, vec![1, 2]);
+        assert_eq!(registry.len(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds registered op count")]
+    fn rollback_to_rejects_len_past_the_end() {
+        let mut registry = OpRegistry::new();
+        registry.rollback_to(1);
     }
 }

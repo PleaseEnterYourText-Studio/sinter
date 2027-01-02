@@ -129,9 +129,9 @@ impl Extension for PermissionExtension {
     }
 }
 
-/// Registering an extension whose bootstrap throws must still remove the
-/// temporary `Deno` namespace; the op stays in the registry (gap #6) but is
-/// unreachable from user code.
+/// Registering an extension whose bootstrap throws must roll the whole
+/// registration back (ops, state, and the temporary `Deno` namespace), while
+/// any op function the bootstrap leaked into a global becomes unusable.
 struct FailingBootstrapExtension;
 
 impl Extension for FailingBootstrapExtension {
@@ -144,7 +144,75 @@ impl Extension for FailingBootstrapExtension {
     }
 
     fn bootstrap_js(&self) -> &'static str {
-        "{ const ops = Deno.core.ops; globalThis.partial = typeof ops.op_failing_bootstrap; throw new Error('bootstrap boom'); }"
+        "{ const ops = Deno.core.ops; globalThis.partial = typeof ops.op_failing_bootstrap; globalThis.leakedOp = ops.op_failing_bootstrap; throw new Error('bootstrap boom'); }"
+    }
+}
+
+/// Writes state in `on_init`, then fails in bootstrap: both the state entries
+/// and the op registration must be rolled back.
+struct RollbackExtension {
+    drops: Arc<AtomicU32>,
+}
+
+impl Extension for RollbackExtension {
+    fn name(&self) -> &'static str {
+        "rollback"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_rollback", op_store)]
+    }
+
+    fn on_init(&self, state: &mut OpState) {
+        let _ = state.set_extension("rollback_extension_state", true);
+        let _ = state.put(TrackedResource(Arc::clone(&self.drops)));
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.rollbackLeaked = ops.op_rollback; throw new Error('rollback boom'); }"
+    }
+}
+
+/// Re-registers the same extension and op names after a rolled-back attempt.
+struct RetryRollbackExtension;
+
+impl Extension for RetryRollbackExtension {
+    fn name(&self) -> &'static str {
+        "rollback"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_rollback", op_mul)]
+    }
+
+    fn on_init(&self, state: &mut OpState) {
+        let _ = state.set_extension("rollback_extension_state", true);
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.retryRollback = { mul: (a, b) => ops.op_rollback(a, b) }; }"
+    }
+}
+
+/// `on_init` writes state and then panics: rollback must still run before the
+/// panic resumes.
+struct PanickingInitExtension {
+    drops: Arc<AtomicU32>,
+}
+
+impl Extension for PanickingInitExtension {
+    fn name(&self) -> &'static str {
+        "panic_init"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_panic_init", op_mul)]
+    }
+
+    fn on_init(&self, state: &mut OpState) {
+        let _ = state.set_extension("panic_init_state", true);
+        let _ = state.put(TrackedResource(Arc::clone(&self.drops)));
+        panic!("on_init boom");
     }
 }
 
@@ -381,6 +449,112 @@ fn failed_extension_registration_still_removes_deno_namespace() {
         direct.to_string().contains("Deno"),
         "expected a ReferenceError naming Deno, got: {direct}"
     );
+
+    // Transactional rollback: the op is gone from the registry, the extension
+    // name was never recorded, and the function leaked into a global by the
+    // failed bootstrap cannot dispatch the op anymore.
+    assert!(core.ops().is_empty());
+    assert!(core.ops().get("op_failing_bootstrap").is_none());
+    assert!(core.extension_names().is_empty());
+    let leaked = core
+        .eval_script("leaked.js", "leakedOp(6, 7)")
+        .expect_err("rolled-back op function must reject calls");
+    assert!(
+        leaked.to_string().contains("not registered"),
+        "expected a not-registered error, got: {leaked}"
+    );
+}
+
+#[test]
+fn failed_registration_rolls_back_state_and_frees_names_for_retry() {
+    let drops = Arc::new(AtomicU32::new(0));
+    let mut core = RuntimeCore::new().expect("runtime");
+
+    let error = core
+        .register_extension(RollbackExtension {
+            drops: Arc::clone(&drops),
+        })
+        .expect_err("bootstrap must fail");
+    assert!(error.to_string().contains("rollback boom"));
+    assert!(core.ops().is_empty());
+    assert!(core.ops().get("op_rollback").is_none());
+    assert!(core.extension_names().is_empty());
+    assert_eq!(core.resource_count().expect("count"), 0);
+    let seeded = core
+        .with_op_state(|state| {
+            (
+                state.extension::<bool>("rollback_extension_state").copied(),
+                state.allocated_count(),
+            )
+        })
+        .expect("op state");
+    assert_eq!(seeded, (None, 1));
+    assert_eq!(drops.load(Ordering::Acquire), 1, "resource drops once");
+    let leaked = core
+        .eval_script("leaked-rollback.js", "rollbackLeaked('x')")
+        .expect_err("leaked rolled-back op must reject");
+    assert!(leaked.to_string().contains("not registered"));
+
+    // Retry with the same extension and op names: nothing stale lingers.
+    core.register_extension(RetryRollbackExtension)
+        .expect("retry registers cleanly");
+    assert_eq!(core.extension_names(), &["rollback"]);
+    assert_eq!(core.ops().len(), 1);
+    assert!(core.ops().get("op_rollback").is_some());
+    let value = core
+        .eval_script("retry.js", "retryRollback.mul(6, 7)")
+        .expect("eval");
+    assert_eq!(value.as_i32(), 42);
+    let seeded = core
+        .with_op_state(|state| state.extension::<bool>("rollback_extension_state").copied())
+        .expect("op state");
+    assert_eq!(seeded, Some(true));
+    let stale = core
+        .eval_script("stale.js", "rollbackLeaked('x')")
+        .expect_err("earlier leaked function stays inactive");
+    assert!(stale.to_string().contains("not registered"));
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn panicking_on_init_rolls_back_before_resuming_the_panic() {
+    let drops = Arc::new(AtomicU32::new(0));
+    let mut core = RuntimeCore::new().expect("runtime");
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        core.register_extension(PanickingInitExtension {
+            drops: Arc::clone(&drops),
+        })
+    }))
+    .expect_err("on_init panic must propagate");
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or_default();
+    assert!(message.contains("on_init boom"), "panic was: {message}");
+
+    assert!(core.ops().is_empty());
+    assert!(core.extension_names().is_empty());
+    assert_eq!(core.resource_count().expect("count"), 0);
+    assert_eq!(drops.load(Ordering::Acquire), 1, "resource drops once");
+    let seeded = core
+        .with_op_state(|state| state.extension::<bool>("panic_init_state").copied())
+        .expect("op state");
+    assert_eq!(seeded, None);
+    let typeof_deno = core.eval_script("t6.js", "typeof Deno").expect("eval");
+    assert_eq!(
+        core.value_to_string(typeof_deno).expect("to string"),
+        "undefined"
+    );
+
+    // The runtime stays usable and normal registration still works.
+    core.register_extension(DemoExtension)
+        .expect("demo registers after rollback");
+    let value = core
+        .eval_script("add.js", "demo.add(20, 22)")
+        .expect("eval");
+    assert_eq!(value.as_i32(), 42);
 }
 
 #[test]
