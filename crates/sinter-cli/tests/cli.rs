@@ -678,6 +678,126 @@ fn binary_supports_jit_flag_and_reports_usage_errors() {
 }
 
 #[test]
+fn binary_rejects_invalid_network_rules_with_usage_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(dir.path(), "entry.ts", "export const ok = true;\n");
+    let entry = dir.path().join("entry.ts");
+    let entry = entry.to_str().expect("utf8 path");
+
+    for (flag, needle) in [
+        ("--allow-net=::1", "enclosed in brackets"),
+        ("--allow-net=::1:443", "enclosed in brackets"),
+        ("--deny-net=::ffff:127.0.0.1", "enclosed in brackets"),
+        ("--allow-net=http://example.com", "not a URL"),
+        ("--allow-net=", "non-empty rule list"),
+        ("--deny-net=", "non-empty rule list"),
+        ("--deny-net=example.com:99999", "port must be a number"),
+        ("--allow-net=*.127.0.0.1", "must name a domain"),
+        ("-A=1", "does not take a value"),
+        ("--allow-all=1", "does not take a value"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sinter"))
+            .args(["run", entry, flag])
+            .output()
+            .expect("spawn sinter");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "flag {flag} must be a usage error; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let flag_name = flag.split('=').next().unwrap_or(flag);
+        assert!(
+            stderr.contains(flag_name),
+            "flag {flag}: stderr should name the flag: {stderr}"
+        );
+        assert!(
+            stderr.contains(needle),
+            "flag {flag}: expected {needle:?} in stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("usage: sinter run"),
+            "flag {flag}: usage text missing from stderr: {stderr}"
+        );
+    }
+
+    // A well-formed rule list still runs normally.
+    let output = Command::new(env!("CARGO_BIN_EXE_sinter"))
+        .args([
+            "run",
+            entry,
+            "--deny-net=127.0.0.1:9",
+            "--allow-net=example.com:443",
+        ])
+        .output()
+        .expect("spawn sinter");
+    assert!(
+        output.status.success(),
+        "valid network flags failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn binary_network_flags_enforce_deny_regardless_of_order() {
+    let server = TestServer::start(Duration::ZERO, "should-not-arrive");
+    let port = server.addr.port();
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "entry.ts",
+        &format!(
+            r#"
+            let caught: any = null;
+            try {{
+                await fetch('{}');
+                throw new Error('fetch should have been denied');
+            }} catch (error) {{
+                caught = error;
+            }}
+            if (!caught
+                || caught.name !== 'PermissionDenied'
+                || caught.code !== 'ERR_PERMISSION_DENIED'
+                || !String(caught.message).includes('(denied by --deny-net)')
+                || !String(caught.message).includes('127.0.0.1:{port}')) {{
+                throw new Error('unexpected denial: '
+                    + (caught && (caught.name + ':' + caught.code + ':' + caught.message)));
+            }}
+            export const denied = true;
+            "#,
+            server.url()
+        ),
+    );
+    let entry = dir.path().join("entry.ts");
+    let entry = entry.to_str().expect("utf8 path");
+    let allow = format!("--allow-net=127.0.0.1:{port}");
+    let deny = "--deny-net=127.0.0.1".to_owned();
+
+    for order in [
+        vec!["--workers", "1", deny.as_str(), allow.as_str()],
+        vec!["--workers", "1", allow.as_str(), deny.as_str()],
+    ] {
+        let mut args = vec!["run", entry];
+        args.extend(order);
+        let output = Command::new(env!("CARGO_BIN_EXE_sinter"))
+            .args(&args)
+            .output()
+            .expect("spawn sinter");
+        assert!(
+            output.status.success(),
+            "deny must win in either flag order ({args:?}): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        server.request_count(),
+        0,
+        "deny rule must prevent any connection regardless of flag order"
+    );
+}
+
+#[test]
 fn binary_reports_missing_entry_and_module_errors_with_nonzero_exit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = dir.path().join("missing.ts");

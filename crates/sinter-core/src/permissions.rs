@@ -941,6 +941,18 @@ mod tests {
         let host_only_deny = net("*", "localhost");
         assert!(!host_only_deny.net().deny_checks_resolved_addresses());
         assert!(!host_only_deny.net().denies_resolved(&[localhost], 8080));
+
+        // Only deny IP rules trigger resolved-address checks: a wildcard deny
+        // or an allow IP rule alone never queries resolution results.
+        let wildcard_deny = net("*", "*.example.com");
+        assert!(!wildcard_deny.net().deny_checks_resolved_addresses());
+        assert!(!wildcard_deny.net().denies_resolved(&[localhost], 8080));
+        let allow_ip_only = net("127.0.0.1", "");
+        assert!(!allow_ip_only.net().deny_checks_resolved_addresses());
+        assert!(!allow_ip_only.net().denies_resolved(&[localhost], 8080));
+        let deny_mapped = net("*", "[::ffff:127.0.0.1]");
+        assert!(deny_mapped.net().deny_checks_resolved_addresses());
+        assert!(deny_mapped.net().denies_resolved(&[localhost], 8080));
     }
 
     #[test]
@@ -979,6 +991,162 @@ mod tests {
         assert!(rules.check_net(&target("example.com", 8443)).is_ok());
 
         assert!(NetTarget::with_scheme("ftp", "example.com", None).is_err());
+
+        // An explicit port wins over the scheme default.
+        let explicit = NetTarget::with_scheme("http", "example.com", Some(443)).expect("target");
+        assert_eq!(explicit.to_string(), "example.com:443");
+        let https_rules = net("example.com:443", "");
+        assert!(https_rules.check_net(&explicit).is_ok());
+        assert!(https_rules.check_net(&http).is_err());
+    }
+
+    #[test]
+    fn ipv6_default_ports_brackets_and_case_canonicalization() {
+        let http = NetTarget::with_scheme("http", "[::1]", None).expect("http ipv6 target");
+        let https = NetTarget::with_scheme("https", "::1", None).expect("https ipv6 target");
+        assert_eq!(http.to_string(), "[::1]:80");
+        assert_eq!(https.to_string(), "[::1]:443");
+
+        let http_only = net("[::1]:80", "");
+        assert!(http_only.check_net(&http).is_ok());
+        assert!(http_only.check_net(&https).is_err());
+
+        let https_only = net("[2001:DB8::1]:443", "");
+        let canonical =
+            NetTarget::with_scheme("https", "[2001:db8:0:0:0:0:0:1]", None).expect("target");
+        assert_eq!(canonical.to_string(), "[2001:db8::1]:443");
+        assert!(https_only.check_net(&canonical).is_ok());
+
+        // A bracketed IPv6 rule without a port matches every port, but never
+        // a different address or a domain.
+        let any_port = net("[::1]", "");
+        assert!(any_port.check_net(&http).is_ok());
+        assert!(any_port.check_net(&https).is_ok());
+        assert!(any_port.check_net(&target("127.0.0.1", 80)).is_err());
+        assert!(any_port.check_net(&target("[::2]", 80)).is_err());
+        assert!(any_port.check_net(&target("example.com", 80)).is_err());
+    }
+
+    #[test]
+    fn wildcard_suffix_normalizes_case_trailing_dot_and_label_boundaries() {
+        let wildcard = net("*.Example.COM.", "");
+        for host in [
+            "a.example.com",
+            "A.EXAMPLE.COM.",
+            "a.b.example.com",
+            "a.b.example.com.",
+        ] {
+            assert!(
+                wildcard.check_net(&target(host, 443)).is_ok(),
+                "{host} should match *.example.com"
+            );
+        }
+        for host in [
+            "example.com",
+            "example.com.",
+            "badexample.com",
+            "notexample.com",
+            "aexample.com",
+            "example.com.evil",
+        ] {
+            assert!(
+                wildcard.check_net(&target(host, 443)).is_err(),
+                "{host} must not match *.example.com"
+            );
+        }
+        // Wildcards never match IP addresses (v4 or v6).
+        assert!(wildcard.check_net(&target("127.0.0.1", 443)).is_err());
+        assert!(wildcard.check_net(&target("[::1]", 443)).is_err());
+
+        // The default port rules apply to wildcard rules too.
+        let https_wildcard = net("*.example.com:443", "");
+        let https = NetTarget::with_scheme("https", "api.example.com", None).expect("https target");
+        let http = NetTarget::with_scheme("http", "api.example.com", None).expect("http target");
+        assert!(https_wildcard.check_net(&https).is_ok());
+        assert!(https_wildcard.check_net(&http).is_err());
+
+        for bad in [
+            "*.*.example.com",
+            "*..example.com",
+            "*.",
+            "*.[::1]",
+            "*.example.com:",
+        ] {
+            assert!(
+                NetRuleSet::parse_list(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_and_deny_composition_accumulates_and_deny_always_wins() {
+        let allow = NetRuleSet::parse_list("127.0.0.1:8080,example.com,*.example.org")
+            .expect("allow rules");
+        let deny = NetRuleSet::parse_list("127.0.0.1,example.com:443").expect("deny rules");
+        let policy = Permissions::deny_all().with_net(NetPermissions::new(allow, deny));
+
+        // Same target present in both sets: deny wins.
+        let denied = policy
+            .check_net(&target("127.0.0.1", 8080))
+            .expect_err("deny must win over allow for the same target");
+        assert_eq!(denied.reason(), DenyReason::ExplicitDeny);
+        assert_eq!(
+            denied.to_string(),
+            "Requires net access to \"127.0.0.1:8080\" (denied by --deny-net)"
+        );
+        assert_eq!(
+            policy
+                .check_net(&target("example.com", 443))
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+        // A deny rule with a different port leaves the allowed port open.
+        assert!(policy.check_net(&target("example.com", 80)).is_ok());
+        // Allowed targets not covered by deny still pass, and unlisted ones
+        // stay default-denied.
+        assert!(policy.check_net(&target("api.example.org", 443)).is_ok());
+        assert_eq!(
+            policy
+                .check_net(&target("other.example", 443))
+                .unwrap_err()
+                .reason(),
+            DenyReason::DefaultDeny
+        );
+
+        // Repeated allow rules accumulate (duplicates do not change matching).
+        let mut accumulated = NetRuleSet::empty();
+        accumulated.extend(NetRuleSet::parse_list("127.0.0.1:8080").expect("first"));
+        accumulated
+            .extend(NetRuleSet::parse_list("127.0.0.1:8080,example.com:80").expect("second"));
+        assert_eq!(accumulated.len(), 3);
+        let policy =
+            Permissions::deny_all().with_net(NetPermissions::new(accumulated, NetRuleSet::empty()));
+        assert!(policy.check_net(&target("127.0.0.1", 8080)).is_ok());
+        assert!(policy.check_net(&target("example.com", 80)).is_ok());
+        assert!(policy.check_net(&target("example.com", 443)).is_err());
+
+        // Repeated deny rules accumulate too: every listed rule is enforced.
+        let mut deny = NetRuleSet::parse_list("127.0.0.1:8080").expect("first deny");
+        deny.extend(NetRuleSet::parse_list("example.com").expect("second deny"));
+        let policy =
+            Permissions::allow_all().with_net(NetPermissions::new(NetRuleSet::any(), deny));
+        assert_eq!(
+            policy
+                .check_net(&target("127.0.0.1", 8080))
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+        assert_eq!(
+            policy
+                .check_net(&target("example.com", 1234))
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+        assert!(policy.check_net(&target("127.0.0.1", 8081)).is_ok());
     }
 
     #[test]

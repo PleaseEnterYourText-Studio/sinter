@@ -1856,3 +1856,99 @@ fn fetch_redirect_to_another_hostname_is_blocked_before_the_second_request() {
         "redirect to a hostname outside the allow list must not be requested"
     );
 }
+
+#[test]
+fn fetch_redirect_chain_authorizes_every_hop_across_hosts_and_ports() {
+    let blocked = TestServer::start(|_| response(200, "OK", &[], b"should-not-arrive"));
+    let blocked_port = blocked.addr.port();
+    let blocked_url = format!("http://127.0.0.1:{blocked_port}/secret");
+    let middle = TestServer::start(move |_| redirect(302, &blocked_url));
+    let middle_port = middle.addr.port();
+    let middle_url = format!("http://localhost:{middle_port}/next");
+    let first = TestServer::start(move |_| redirect(302, &middle_url));
+    let first_port = first.addr.port();
+    let start_url = format!("http://127.0.0.1:{first_port}/start");
+
+    // Allow the first hop by IPv4 literal and the second hop by hostname;
+    // the third hop is not listed and must be default-denied before connecting.
+    let allow = format!("127.0.0.1:{first_port},localhost:{middle_port}");
+    let mut core = net_runtime(&allow, "");
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{ done: false }};
+            fetch('{start_url}').then(
+                () => {{ out.outcome = 'resolved'; out.done = true; }},
+                (error) => {{
+                    out.name = error.name;
+                    out.code = error.code;
+                    out.message = error.message;
+                    out.done = true;
+                }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.outcome || ''"), "");
+    assert_eq!(eval_string(&mut core, "out.name"), "PermissionDenied");
+    assert_eq!(eval_string(&mut core, "out.code"), "ERR_PERMISSION_DENIED");
+    assert_eq!(
+        eval_string(&mut core, "out.message"),
+        format!(r#"Requires net access to "127.0.0.1:{blocked_port}""#)
+    );
+    assert_eq!(
+        first.requests().len(),
+        1,
+        "the authorized first hop must be requested exactly once"
+    );
+    assert_eq!(
+        middle.requests().len(),
+        1,
+        "the authorized second hop (different host and port) must be requested once"
+    );
+    assert_eq!(
+        blocked.requests().len(),
+        0,
+        "the unauthorized third hop must receive zero requests"
+    );
+}
+
+#[test]
+fn fetch_redirect_to_explicitly_denied_target_reports_deny_reason() {
+    let denied = TestServer::start(|_| response(200, "OK", &[], b"should-not-arrive"));
+    let denied_port = denied.addr.port();
+    let denied_url = format!("http://127.0.0.1:{denied_port}/secret");
+    let allowed = TestServer::start(move |_| redirect(302, &denied_url));
+    let allowed_port = allowed.addr.port();
+
+    let mut core = net_runtime("*", &format!("127.0.0.1:{denied_port}"));
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{ done: false }};
+            fetch('http://127.0.0.1:{allowed_port}/start').then(
+                () => {{ out.outcome = 'resolved'; out.done = true; }},
+                (error) => {{
+                    out.name = error.name;
+                    out.code = error.code;
+                    out.message = error.message;
+                    out.done = true;
+                }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.outcome || ''"), "");
+    assert_eq!(eval_string(&mut core, "out.name"), "PermissionDenied");
+    assert_eq!(eval_string(&mut core, "out.code"), "ERR_PERMISSION_DENIED");
+    assert_eq!(
+        eval_string(&mut core, "out.message"),
+        format!(r#"Requires net access to "127.0.0.1:{denied_port}" (denied by --deny-net)"#)
+    );
+    assert_eq!(allowed.requests().len(), 1);
+    assert_eq!(denied.requests().len(), 0);
+}

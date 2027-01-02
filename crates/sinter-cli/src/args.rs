@@ -640,6 +640,145 @@ mod tests {
         );
     }
 
+    #[test]
+    fn network_permission_flags_accumulate_in_any_order() {
+        fn run(args: &[&str]) -> RunArgs {
+            let Invocation::Run(run) = parse(args).expect("parse") else {
+                panic!("expected run");
+            };
+            run
+        }
+
+        let loopback = NetTarget::new("127.0.0.1", 8080).expect("target");
+        let loopback_other = NetTarget::new("127.0.0.1", 8081).expect("target");
+        let example = NetTarget::new("example.com", 443).expect("target");
+
+        // A bare `--allow-net` does not consume the next token as a rule list:
+        // the next token stays the entry module.
+        let bare_allow = run(&["sinter", "run", "--allow-net", "entry.ts"]);
+        assert_eq!(bare_allow.entry, PathBuf::from("entry.ts"));
+        assert!(bare_allow.permissions.check_net(&example).is_ok());
+        let bare_deny = run(&["sinter", "run", "--deny-net", "entry.ts"]);
+        assert_eq!(bare_deny.entry, PathBuf::from("entry.ts"));
+        assert_eq!(
+            bare_deny
+                .permissions
+                .check_net(&example)
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+
+        // Deny listed before allow still wins.
+        let deny_first = run(&[
+            "sinter",
+            "run",
+            "--deny-net=127.0.0.1",
+            "--allow-net=127.0.0.1:8080",
+            "entry.ts",
+        ]);
+        assert_eq!(
+            deny_first
+                .permissions
+                .check_net(&loopback)
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+        // A bare deny-all denies everything even if allow rules follow.
+        let deny_all_then_allow = run(&[
+            "sinter",
+            "run",
+            "--deny-net",
+            "--allow-net=example.com:443",
+            "entry.ts",
+        ]);
+        assert_eq!(
+            deny_all_then_allow
+                .permissions
+                .check_net(&example)
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+
+        // Interleaved repeated allow/deny flags accumulate independently, and
+        // the order of -A relative to --deny-net does not matter.
+        let interleaved = run(&[
+            "sinter",
+            "run",
+            "--allow-net=127.0.0.1:8080",
+            "--deny-net=127.0.0.1:8081",
+            "--allow-net=example.com:443",
+            "--deny-net=example.com:443",
+            "entry.ts",
+        ]);
+        assert!(interleaved.permissions.check_net(&loopback).is_ok());
+        assert_eq!(
+            interleaved
+                .permissions
+                .check_net(&loopback_other)
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+        assert_eq!(
+            interleaved
+                .permissions
+                .check_net(&example)
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+
+        let allow_all_first = run(&[
+            "sinter",
+            "run",
+            "-A",
+            "--deny-net=127.0.0.1:8080",
+            "entry.ts",
+        ]);
+        let deny_first_allow_all = run(&[
+            "sinter",
+            "run",
+            "--deny-net=127.0.0.1:8080",
+            "-A",
+            "entry.ts",
+        ]);
+        assert_eq!(
+            allow_all_first.permissions,
+            deny_first_allow_all.permissions
+        );
+        assert_eq!(
+            deny_first_allow_all
+                .permissions
+                .check_net(&loopback)
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+        assert!(deny_first_allow_all.permissions.check_net(&example).is_ok());
+
+        // Even with explicit allow rules, a later bare --deny-net wins.
+        let env_layout = run(&[
+            "sinter",
+            "run",
+            "--allow-net=example.com",
+            "--allow-net=127.0.0.1",
+            "--deny-net=example.com",
+            "entry.ts",
+        ]);
+        assert_eq!(
+            env_layout
+                .permissions
+                .check_net(&example)
+                .unwrap_err()
+                .reason(),
+            DenyReason::ExplicitDeny
+        );
+        assert!(env_layout.permissions.check_net(&loopback).is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn parse_args_os_accepts_non_utf8_entry_paths() {
