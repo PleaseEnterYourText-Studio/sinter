@@ -3,12 +3,18 @@
 
 Runs the SAME pure-ESM workload (``benches/workload/route_handler.mjs``) on:
 
-* ``sinter run --allow-net=127.0.0.1:<port> --workers 1 --jit off --metrics``
-  (debug and release binaries)
-* ``sinter run --allow-net=127.0.0.1:<port> --workers 1 --jit on  --metrics``
-  (debug and release binaries)
+* ``sinter run --allow-net=127.0.0.1:<port> --workers N --jit off --metrics``
+  (debug and release binaries, and each ``N`` in the ``--workers`` matrix)
+* ``sinter run --allow-net=127.0.0.1:<port> --workers N --jit on  --metrics``
+  (debug and release binaries, and each ``N`` in the ``--workers`` matrix)
 * Node.js 22 (``node``)
 * Bun (reported as ``N/A (not installed)`` when missing)
+
+The ``--workers`` matrix defaults to ``1``; passing ``--workers 1,2`` measures
+every listed worker count for each sinter profile/JIT mode and keeps a
+separate labelled runtime entry per matrix point (labels gain a ``-wN`` suffix
+whenever the matrix is not the single default ``1``, while Node/Bun are
+single-process baselines measured once per run).
 
 Both the ``debug`` and ``release`` sinter binaries are measured by default
 (``--profiles debug,release``) so debug-build host overhead is visible rather
@@ -39,6 +45,7 @@ Usage:
     python3 benches/compare.py                       # debug + release sinter
     python3 benches/compare.py --profiles release    # release sinter only
     python3 benches/compare.py --samples 12 --iterations 50 --warmup 2
+    python3 benches/compare.py --workers 1,2         # worker-count matrix
     python3 benches/compare.py --json-out benches/results/latest.json
 
 Environment:
@@ -50,8 +57,9 @@ Environment:
                                (``<target>/<profile>/sinter``)
     SINTER_BENCH_TIMEOUT_SEC   per-process timeout (default 60 s)
 
-Results use schema ``sinter-bench-v2`` (per-runtime ``profile`` / ``jit`` /
-``binary`` metadata).
+Results use schema ``sinter-bench-v3`` (per-runtime ``profile`` / ``jit`` /
+``workers`` / ``binary`` metadata; ``workload.workers`` is the worker-count
+list, always ``[1]`` for the default single-point run).
 """
 
 from __future__ import annotations
@@ -323,16 +331,23 @@ def collect_runtime(
     warmup: int,
     timeout_sec: float,
     is_sinter: bool,
+    workers: int = 1,
 ) -> dict:
+    # Every sinter worker runs the full module graph, so each process emits
+    # `workers` reports and `workers * iterations` /io requests. Node/Bun are
+    # single-process baselines (workers=1).
+    reports_per_run = workers
     # Warm-up runs: validate the workload/command, discard timings and reports.
     state.clear_reports(label)
     for _ in range(warmup):
         run_once(command, state=state, label=label, timeout_sec=timeout_sec)
-    # A warm-up report is expected for every warm-up process too.
+    # A warm-up report is expected for every warm-up process/worker too.
     warmup_reports = state.take_reports(label)
-    if len(warmup_reports) != warmup:
+    expected_warmup_reports = warmup * reports_per_run
+    if len(warmup_reports) != expected_warmup_reports:
         raise WorkloadError(
-            f"{label}: expected {warmup} warm-up reports, got {len(warmup_reports)}"
+            f"{label}: expected {expected_warmup_reports} warm-up reports, "
+            f"got {len(warmup_reports)}"
         )
 
     state.clear_reports(label)
@@ -366,12 +381,13 @@ def collect_runtime(
             raise WorkloadError(f"{label}: unexpected stderr: {stderr[:400]}")
 
     reports = state.take_reports(label)
-    if len(reports) != samples:
+    expected_reports = samples * reports_per_run
+    if len(reports) != expected_reports:
         raise WorkloadError(
-            f"{label}: expected {samples} reports, got {len(reports)}"
+            f"{label}: expected {expected_reports} reports, got {len(reports)}"
         )
     io_delta = state.io_count() - io_before
-    expected_io = samples * iterations
+    expected_io = samples * iterations * reports_per_run
     if io_delta != expected_io:
         raise WorkloadError(
             f"{label}: expected {expected_io} /io requests, saw {io_delta}"
@@ -458,9 +474,11 @@ def format_metric(value, digits: int = 2) -> str:
 def print_summary(result: dict) -> None:
     labels = list(result["runtimes"].keys())
     print()
+    workers = result["workload"]["workers"]
+    workers_text = ",".join(str(value) for value in workers)
     print(
         "Runtime matrix "
-        f"(workers={result['workload']['workers']}, "
+        f"(workers={workers_text}, "
         f"samples={result['workload']['samples']}, "
         f"iterations={result['workload']['iterations']}, "
         f"warmup={result['workload']['warmup']})"
@@ -545,7 +563,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--samples", type=int, default=12, help="measured runs per runtime (default 12)")
     parser.add_argument("--iterations", type=int, default=50, help="workload rounds per run (default 50)")
     parser.add_argument("--warmup", type=int, default=2, help="discarded warm-up runs per runtime (default 2)")
-    parser.add_argument("--workers", type=int, default=1, help="sinter --workers (default 1)")
+    parser.add_argument(
+        "--workers",
+        default="1",
+        help="comma-separated sinter --workers matrix (default 1), e.g. 1,2",
+    )
     parser.add_argument(
         "--timeout",
         type=float,
@@ -563,8 +585,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="raw JSON report path (default benches/results/latest.json)",
     )
     args = parser.parse_args(argv)
-    if args.samples < 1 or args.iterations < 1 or args.warmup < 0 or args.workers < 1:
-        parser.error("--samples/--iterations/--workers must be >= 1 and --warmup >= 0")
+    try:
+        worker_list = [int(item.strip()) for item in args.workers.split(",") if item.strip()]
+    except ValueError:
+        parser.error("--workers must be a comma-separated list of positive integers")
+    if not worker_list or any(value < 1 for value in worker_list):
+        parser.error("--workers must be a comma-separated list of positive integers")
+    if len(set(worker_list)) != len(worker_list):
+        parser.error("--workers must not contain duplicate values")
+    args.worker_list = worker_list
+    if args.samples < 1 or args.iterations < 1 or args.warmup < 0:
+        parser.error("--samples/--iterations must be >= 1 and --warmup >= 0")
     if args.timeout <= 0:
         parser.error("--timeout must be > 0")
     profiles = [item.strip() for item in args.profiles.split(",") if item.strip()]
@@ -594,7 +625,7 @@ def main(argv: list[str]) -> int:
     report_url = base_url + "/report"
 
     result: dict = {
-        "schema": "sinter-bench-v2",
+        "schema": "sinter-bench-v3",
         "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "host": {
             "platform": platform.platform(),
@@ -604,7 +635,7 @@ def main(argv: list[str]) -> int:
         },
         "workload": {
             "module": "benches/workload/route_handler.mjs",
-            "workers": args.workers,
+            "workers": args.worker_list,
             "samples": args.samples,
             "iterations": args.iterations,
             "warmup": args.warmup,
@@ -643,42 +674,54 @@ def main(argv: list[str]) -> int:
         with tempfile.TemporaryDirectory(prefix="sinter-bench-") as tmp:
             workdir = Path(tmp)
 
+            worker_matrix = args.worker_list
+            multi_worker_point = len(worker_matrix) > 1
             for profile in args.profile_list:
                 sinter_bin = profile_bins[profile]
                 for jit_mode in ("off", "on"):
-                    label = f"sinter-{profile}-jit-{jit_mode}"
-                    print(
-                        f"==> {label}: {args.samples} samples x {args.iterations} iterations",
-                        flush=True,
-                    )
-                    entry = write_entry(
-                        workdir, label, io_url, report_url, label, args.iterations
-                    )
-                    command = [
-                        str(sinter_bin),
-                        "run",
-                        f"--allow-net=127.0.0.1:{port}",
-                        "--workers",
-                        str(args.workers),
-                        "--jit",
-                        jit_mode,
-                        "--metrics",
-                        str(entry),
-                    ]
-                    entry_result = collect_runtime(
-                        label=label,
-                        command=command,
-                        state=state,
-                        samples=args.samples,
-                        iterations=args.iterations,
-                        warmup=args.warmup,
-                        timeout_sec=args.timeout,
-                        is_sinter=True,
-                    )
-                    entry_result["profile"] = profile
-                    entry_result["jit"] = jit_mode
-                    entry_result["binary"] = str(sinter_bin)
-                    result["runtimes"][label] = entry_result
+                    for workers in worker_matrix:
+                        base_label = f"sinter-{profile}-jit-{jit_mode}"
+                        # Keep the Week 6/7 label for the default single
+                        # workers=1 point; every other point gets -wN.
+                        if workers == 1 and not multi_worker_point:
+                            label = base_label
+                        else:
+                            label = f"{base_label}-w{workers}"
+                        print(
+                            f"==> {label}: {args.samples} samples x {args.iterations} "
+                            f"iterations x {workers} worker(s)",
+                            flush=True,
+                        )
+                        entry = write_entry(
+                            workdir, label, io_url, report_url, label, args.iterations
+                        )
+                        command = [
+                            str(sinter_bin),
+                            "run",
+                            f"--allow-net=127.0.0.1:{port}",
+                            "--workers",
+                            str(workers),
+                            "--jit",
+                            jit_mode,
+                            "--metrics",
+                            str(entry),
+                        ]
+                        entry_result = collect_runtime(
+                            label=label,
+                            command=command,
+                            state=state,
+                            samples=args.samples,
+                            iterations=args.iterations,
+                            warmup=args.warmup,
+                            timeout_sec=args.timeout,
+                            is_sinter=True,
+                            workers=workers,
+                        )
+                        entry_result["profile"] = profile
+                        entry_result["jit"] = jit_mode
+                        entry_result["workers"] = workers
+                        entry_result["binary"] = str(sinter_bin)
+                        result["runtimes"][label] = entry_result
 
             if node_bin and node_version:
                 label = f"node-{node_version.lstrip('v')}"
