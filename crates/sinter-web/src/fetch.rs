@@ -15,6 +15,12 @@
 //!   `BodyPipe` named by `bodyStream`: `0` + chunk bytes, `1` (end of body),
 //!   or `2` + UTF-8 error message. The promise fulfills with the frame as a
 //!   `Uint8Array`;
+//! * `op_body_read_all` (async) drains the whole body pipe in one completion:
+//!   every buffered chunk concatenated plus the terminal outcome. This is the
+//!   fast path behind `Response.json()`/`text()`/`arrayBuffer()` on network
+//!   bodies — one cross-thread completion instead of one per body frame —
+//!   while `getReader()` consumers keep the per-chunk `op_body_read` path
+//!   with incremental delivery;
 //! * `op_body_close` (sync) removes a body pipe from the runtime's registry,
 //!   wakes the worker and aborts waiting reads. Called by JS on EOF, stream
 //!   error, cancel and abort;
@@ -113,6 +119,7 @@
 //! | pending `op_fetch` promise | `op_fetch` via `create_pending_promise_with_abort` | removed on settlement | reaped by `poll_event_loop` with an `AbortError` | root released by the pending-table drop |
 //! | `BodyPipe` (stream id) | worker after final headers, inserted into the `BodyStreams` extension registry | `op_body_close` on EOF, error frame, stream cancel or abort | same (abort listener closes the pipe) | `BodyStreams::drop` closes every pipe and wakes blocked workers |
 //! | pending `op_body_read` promise | `op_body_read` via `create_cancellable_pending_promise` | removed when the worker or the op fulfills it | `op_body_close` aborts waiting handles; reaped by `poll_event_loop` | root released by the pending-table drop |
+//! | pending `op_body_read_all` promise | `op_body_read_all` via `create_cancellable_pending_promise` | fulfilled with the concatenated body at the terminal (or at once when the body already ended) | `op_body_close` aborts waiting handles; reaped by `poll_event_loop` | root released by the pending-table drop |
 //! | `ureq::Agent` + pool | `fetch_agent` (first `op_fetch`; extension map entry, not a rid) | never closed — reused by later fetches | same | dropped with `OpState`, closing idle connections |
 //! | worker thread | `op_fetch` | exits after delivering the terminal body frame (or headers-only for null bodies) | wakes on the closed pipe / sees `is_aborted()` and exits | sender returns `Closed`; worker exits |
 
@@ -170,6 +177,7 @@ pub(crate) fn descriptors() -> Vec<OpDescriptor> {
     vec![
         OpDescriptor::asynchronous("op_fetch", op_fetch),
         OpDescriptor::asynchronous("op_body_read", op_body_read),
+        OpDescriptor::asynchronous("op_body_read_all", op_body_read_all),
         OpDescriptor::sync("op_body_close", op_body_close),
         OpDescriptor::sync("op_body_stream_count", op_body_stream_count),
         OpDescriptor::sync("op_close_resource", op_close_resource),
@@ -250,6 +258,10 @@ impl BodyTerminal {
 struct BodyWaiter {
     promise_id: u32,
     handle: AbortHandle,
+    /// Whole-body read (`op_body_read_all`): waits for the terminal outcome
+    /// and receives every buffered chunk plus the terminal in one completion,
+    /// instead of one completion per chunk frame.
+    all: bool,
 }
 
 struct PipeInner {
@@ -264,11 +276,31 @@ struct PipeInner {
     closed: bool,
 }
 
-/// Result of registering an `op_body_read` against a pipe.
+impl PipeInner {
+    /// Concatenates and removes every buffered chunk (whole-body delivery).
+    fn take_chunks(&mut self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.buffered_bytes);
+        while let Some(chunk) = self.chunks.pop_front() {
+            bytes.extend_from_slice(&chunk);
+        }
+        self.buffered_bytes = 0;
+        bytes
+    }
+}
+
+/// Rejection parity with the streaming frame path, which surfaces body read
+/// failures as `TypeError("fetch failed: <message>")`.
+fn body_error(message: String) -> CompletionError {
+    CompletionError::type_error(format!("fetch failed: {message}"))
+}
+
+/// Result of registering a read against a pipe.
 enum ReadDecision {
     /// The frame can be delivered at once (buffered chunk, terminal or EOF
     /// for an already-closed pipe).
     Frame(CompletionValue),
+    /// The terminal outcome is an error: reject the promise at once.
+    Reject(CompletionError),
     /// The promise id was queued; the worker (or a later close) will settle it.
     Waiting,
 }
@@ -304,8 +336,8 @@ impl BodyPipe {
         self.lock().closed
     }
 
-    /// Registers a read: hands out a buffered chunk or terminal frame when
-    /// one is ready, otherwise queues the promise id for the worker.
+    /// Registers a chunk read: hands out a buffered chunk or terminal frame
+    /// when one is ready, otherwise queues the promise id for the worker.
     fn request_read(&self, promise_id: u32, handle: AbortHandle) -> ReadDecision {
         let mut inner = self.lock();
         if inner.closed {
@@ -319,22 +351,65 @@ impl BodyPipe {
             return ReadDecision::Frame(chunk_frame(chunk));
         }
         if let Some(terminal) = inner.terminal.clone() {
-            return ReadDecision::Frame(terminal.frame());
+            return match terminal {
+                BodyTerminal::Eof => ReadDecision::Frame(terminal.frame()),
+                BodyTerminal::Error(message) => ReadDecision::Reject(body_error(message)),
+            };
         }
-        inner.waiters.push_back(BodyWaiter { promise_id, handle });
+        inner.waiters.push_back(BodyWaiter {
+            promise_id,
+            handle,
+            all: false,
+        });
         ReadDecision::Waiting
     }
 
-    /// Hands a chunk to the oldest waiting read, or buffers it. Blocks on the
-    /// condvar while the buffer is at the high-water mark; returns `false`
-    /// when the pipe was closed and the worker should stop.
+    /// Registers a whole-body read (`op_body_read_all`): one completion
+    /// carries every buffered chunk plus the terminal outcome, so a
+    /// `json()`/`text()` consumer costs a single cross-thread round trip
+    /// instead of one per body frame. When the worker has already stored the
+    /// terminal the bytes are handed out at once; otherwise the promise is
+    /// queued and [`BodyPipe::deliver_terminal`] settles it with everything
+    /// the pipe holds when the body ends.
+    fn request_read_all(&self, promise_id: u32, handle: AbortHandle) -> ReadDecision {
+        let mut inner = self.lock();
+        if inner.closed {
+            return ReadDecision::Frame(CompletionValue::Bytes(Bytes::new()));
+        }
+        if let Some(terminal) = inner.terminal.clone() {
+            let bytes = inner.take_chunks();
+            self.space.notify_all();
+            return match terminal {
+                BodyTerminal::Eof => {
+                    ReadDecision::Frame(CompletionValue::Bytes(Bytes::from(bytes)))
+                }
+                BodyTerminal::Error(message) => ReadDecision::Reject(body_error(message)),
+            };
+        }
+        inner.waiters.push_back(BodyWaiter {
+            promise_id,
+            handle,
+            all: true,
+        });
+        ReadDecision::Waiting
+    }
+
+    /// Hands a chunk to the oldest waiting chunk read, or buffers it. A
+    /// whole-body waiter (`all`) is skipped: it only settles at the terminal,
+    /// so the chunk is buffered for it. Blocks on the condvar while the
+    /// buffer is at the high-water mark; returns `false` when the pipe was
+    /// closed and the worker should stop.
     fn deliver_chunk(&self, chunk: Bytes) -> bool {
         let mut inner = self.lock();
         loop {
             if inner.closed {
                 return false;
             }
-            if let Some(waiter) = inner.waiters.pop_front() {
+            let chunk_waiter = match inner.waiters.front() {
+                Some(BodyWaiter { all: false, .. }) => inner.waiters.pop_front(),
+                _ => None,
+            };
+            if let Some(waiter) = chunk_waiter {
                 drop(inner);
                 let sent = self.sender.fulfill(waiter.promise_id, chunk_frame(chunk));
                 return sent.is_ok();
@@ -351,17 +426,38 @@ impl BodyPipe {
         }
     }
 
-    /// Records a terminal outcome. A waiting read receives it immediately;
-    /// the terminal also stays stored so a later read (or a read racing the
+    /// Records a terminal outcome. A waiting chunk read receives the terminal
+    /// frame immediately; a waiting whole-body read receives every buffered
+    /// chunk concatenated plus the terminal outcome in one completion. The
+    /// terminal also stays stored so a later read (or a read racing the
     /// terminal) observes the same outcome after buffered chunks drain.
     fn deliver_terminal(&self, terminal: BodyTerminal) {
         let mut inner = self.lock();
         if inner.closed {
             return;
         }
-        let waiter = inner.waiters.pop_front();
-        let frame = terminal.frame();
+        let stored = terminal.clone();
         inner.terminal = Some(terminal);
+        if matches!(inner.waiters.front(), Some(BodyWaiter { all: true, .. })) {
+            let waiter = inner.waiters.pop_front().expect("front whole-body waiter");
+            let bytes = inner.take_chunks();
+            drop(inner);
+            self.space.notify_all();
+            match stored {
+                BodyTerminal::Eof => {
+                    let _ = self.sender.fulfill(
+                        waiter.promise_id,
+                        CompletionValue::Bytes(Bytes::from(bytes)),
+                    );
+                }
+                BodyTerminal::Error(message) => {
+                    let _ = self.sender.reject(waiter.promise_id, body_error(message));
+                }
+            }
+            return;
+        }
+        let waiter = inner.waiters.pop_front();
+        let frame = stored.frame();
         drop(inner);
         if let Some(waiter) = waiter {
             let _ = self.sender.fulfill(waiter.promise_id, frame);
@@ -586,6 +682,40 @@ fn op_body_read(
         ReadDecision::Waiting => {}
         ReadDecision::Frame(frame) => {
             deliver_immediate(invocation.completion_sender(), promise_id, frame);
+        }
+        ReadDecision::Reject(error) => {
+            let _ = invocation.completion_sender().try_reject(promise_id, error);
+        }
+    }
+    Ok(OpResult::Async { promise_id })
+}
+
+/// Reads the whole body of the body pipe `stream_id` (argument 0) in one
+/// completion: every buffered chunk concatenated plus the terminal outcome.
+/// Resolves with the raw body bytes (no frame tag) on EOF and rejects with a
+/// `TypeError` on a mid-body failure. A cancellable promise like
+/// `op_body_read`, so `op_body_close` aborts a pending whole-body read too.
+///
+/// This is the fast path behind `Response.json()`/`text()`/`arrayBuffer()` on
+/// network bodies: one cross-thread completion instead of one per body frame.
+fn op_body_read_all(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let stream_id = invocation.arg_u32(0)?;
+    let streams =
+        existing_body_streams(state).ok_or(OpError::ResourceNotFound { rid: stream_id })?;
+    let pipe = streams
+        .get(stream_id)
+        .ok_or(OpError::ResourceNotFound { rid: stream_id })?;
+    let (promise_id, handle) = invocation.create_cancellable_pending_promise()?;
+    match pipe.request_read_all(promise_id, handle) {
+        ReadDecision::Waiting => {}
+        ReadDecision::Frame(frame) => {
+            deliver_immediate(invocation.completion_sender(), promise_id, frame);
+        }
+        ReadDecision::Reject(error) => {
+            let _ = invocation.completion_sender().try_reject(promise_id, error);
         }
     }
     Ok(OpResult::Async { promise_id })

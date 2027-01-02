@@ -456,6 +456,18 @@
         if (state.bodyBytes !== null) {
             return Promise.resolve(state.bodyBytes.slice());
         }
+        // Network bodies drain in one native round trip; every other stream
+        // (tee branches, byte-backed bodies) walks chunk by chunk. A locked
+        // stream keeps the incremental path, which reports the lock error.
+        if (
+            typeof internals.readNetworkBodyAll === 'function' &&
+            !internals.readableStreamLocked(state.bodyStream)
+        ) {
+            const direct = internals.readNetworkBodyAll(state.bodyStream);
+            if (direct !== null) {
+                return direct;
+            }
+        }
         return readAllBytes(state.bodyStream);
     }
 

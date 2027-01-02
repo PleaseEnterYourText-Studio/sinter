@@ -1057,6 +1057,168 @@ fn fetch_response_body_lifecycle_bytes_arraybuffer_and_null_bodies() {
     assert_eq!(eval_string(&mut core, "out.headBodyUsed"), "false");
 }
 
+// --------------------------------- whole-body fast path (`op_body_read_all`)
+
+#[test]
+fn fetch_json_drains_a_small_body_in_one_native_round_trip() {
+    let server = TestServer::start(|_| {
+        response(
+            200,
+            "OK",
+            &[("content-type", "application/json")],
+            br#"{"ok":true,"sum":3}"#,
+        )
+    });
+    let url = server.url("/json");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{url}').then(
+                (r) => {{
+                    out.pipeWhilePending = web.__bodyStreamCount();
+                    return r.json().then((parsed) => {{
+                        out.parsed = JSON.stringify(parsed);
+                        out.pipeAfterJson = web.__bodyStreamCount();
+                        out.done = true;
+                    }});
+                }},
+                (error) => {{ out.error = error.name + ':' + error.message; out.done = true; }},
+            );
+            "#
+        ),
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.error || ''"), "");
+    // The native pipe exists while the fetch is in flight...
+    assert_eq!(eval_string(&mut core, "out.pipeWhilePending"), "1");
+    // ...and the whole-body fast path closes it without further chunk reads.
+    assert_eq!(
+        eval_string(&mut core, "out.parsed"),
+        r#"{"ok":true,"sum":3}"#
+    );
+    assert_eq!(eval_string(&mut core, "out.pipeAfterJson"), "0");
+}
+
+#[test]
+fn fetch_json_rejects_with_the_signal_reason_when_aborted_mid_body() {
+    let gate = gate();
+    let server_gate = gate.clone();
+    let server = TestServer::start_raw(move |request, stream| {
+        if request.target != "/trickle" {
+            let _ = stream.write_all(&response(404, "Not Found", &[], b""));
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 7\r\nconnection: close\r\n\r\n");
+        let _ = stream.flush();
+        let _ = stream.write_all(b"{\"a\":");
+        let _ = stream.flush();
+        wait_gate(&server_gate);
+        let _ = stream.write_all(b"1}");
+    });
+    let url = server.url("/trickle");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            globalThis.controller = new AbortController();
+            fetch('{url}', {{ signal: controller.signal }}).then(
+                (r) => {{
+                    out.pipeWhilePending = web.__bodyStreamCount();
+                    return r.json().then(
+                        (parsed) => {{ out.parsed = JSON.stringify(parsed); out.done = true; }},
+                        (error) => {{ out.jsonError = 'rejected:' + error; out.done = true; }},
+                    );
+                }},
+                (error) => {{ out.fetchError = error.name + ':' + error.message; out.done = true; }},
+            );
+            "#
+        ),
+    );
+    poll_until(
+        &mut core,
+        "out.pipeWhilePending === 1",
+        Duration::from_secs(5),
+    );
+    // Abort while the whole-body read waits for the terminal outcome: the
+    // pending read rejects with the signal's reason and the pipe is closed.
+    eval(
+        &mut core,
+        r#"
+        controller.abort('too-slow');
+        "#,
+    );
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.fetchError || ''"), "");
+    assert_eq!(
+        eval_string(&mut core, "out.jsonError || ''"),
+        "rejected:too-slow",
+        "the whole-body read must reject with the signal's reason"
+    );
+    assert_eq!(eval_string(&mut core, "web.__bodyStreamCount()"), "0");
+    open_gate(&gate);
+}
+
+#[test]
+fn fetch_json_merges_buffered_and_late_chunks_into_one_completion() {
+    let gate = gate();
+    let server_gate = gate.clone();
+    let server = TestServer::start_raw(move |request, stream| {
+        if request.target != "/trickle" {
+            let _ = stream.write_all(&response(404, "Not Found", &[], b""));
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 7\r\nconnection: close\r\n\r\n{\"a\":");
+        let _ = stream.flush();
+        wait_gate(&server_gate);
+        let _ = stream.write_all(b"1}");
+        let _ = stream.flush();
+    });
+    let url = server.url("/trickle");
+    let mut core = runtime();
+    eval(
+        &mut core,
+        &format!(
+            r#"
+            globalThis.out = {{}};
+            fetch('{url}').then(
+                (r) => {{
+                    const pending = r.json().then(
+                        (parsed) => {{ out.parsed = JSON.stringify(parsed); out.done = true; }},
+                        (error) => {{ out.error = error.name + ':' + error.message; out.done = true; }},
+                    );
+                    out.pipeWhileWaiting = web.__bodyStreamCount();
+                    return pending;
+                }},
+                (error) => {{ out.error = error.name + ':' + error.message; out.done = true; }},
+            );
+            "#
+        ),
+    );
+    // `json()` registered its whole-body read while the body was still
+    // trickling in; only now does the server finish it.
+    poll_until(
+        &mut core,
+        "out.pipeWhileWaiting === 1",
+        Duration::from_secs(5),
+    );
+    open_gate(&gate);
+    poll_until(&mut core, "out.done === true", Duration::from_secs(5));
+    assert_eq!(eval_string(&mut core, "out.error || ''"), "");
+    assert_eq!(
+        eval_string(&mut core, "out.parsed"),
+        r#"{"a":1}"#,
+        "the whole-body read must merge the buffered prefix with the late chunks"
+    );
+    assert_eq!(eval_string(&mut core, "web.__bodyStreamCount()"), "0");
+}
+
 #[test]
 fn fetch_parallel_requests_settle_independently_and_release_resources() {
     let server = TestServer::start(|request| match request.target.as_str() {

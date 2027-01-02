@@ -742,4 +742,12 @@
         const state = streamStates.get(stream);
         return state !== undefined && state.reader !== null;
     };
+    // Number of pending `reader.read()` requests. Pulls fired while this is
+    // zero are construction-time eager pulls (WHATWG fills the queue on
+    // startup), not consumer demand; fetch_bootstrap uses this to keep the
+    // eager pull from drawing chunks out of the native body pipe.
+    internals.readableStreamReadRequestCount = (controller) => {
+        const state = controllerStates.get(controller);
+        return state !== undefined ? state.readRequests.length : 0;
+    };
 })();
