@@ -7,7 +7,9 @@
 //! names reach the loader instead of panicking in the argument parser.
 
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 use sinter_core::{JitMode, NetPermissions, NetRuleSet, Permissions};
@@ -19,28 +21,46 @@ use sinter_core::{JitMode, NetPermissions, NetRuleSet, Permissions};
 /// far above any practical core count while still bounded.
 pub const MAX_WORKERS: usize = 64;
 
+/// Default `--listen` address of `sinter serve`: loopback only, port 8080.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+
 /// Usage text printed for `--help` and on argument errors.
 pub const USAGE: &str = "\
 usage: sinter run [options] <entry.ts>
+       sinter serve [options] <entry.ts>
 
-Run a TypeScript/ESM entry module in per-core worker runtimes.
+Run a TypeScript/ESM entry module, or serve HTTP/1.1 requests with it.
 
-options:
-  --workers <n>       worker runtimes, 1..=64 (default: available parallelism)
+commands:
+  run                 evaluate the entry module in per-core worker runtimes
+  serve               serve HTTP/1.1 with the entry module's default-exported
+                      `(request: Request) => Response | Promise<Response>` handler
+
+common options:
+  --workers <n>       worker runtimes, 1..=64 (run default: available parallelism; serve default: 1)
   --cache-dir <dir>   enable the on-disk compile cache in <dir> (private directory)
   --jit <on|off>      process-wide JIT mode (default: LIBJS_JIT or on)
-  --timeout-ms <ms>   fail when module execution does not settle within <ms>
-  --metrics           print a JSON run report to stdout
-  --allow-net[=<list>] allow network access (all, or comma-separated host[:port] rules)
-  --deny-net[=<list>]  deny network access (all, or comma-separated host[:port] rules)
+  --timeout-ms <ms>   fail when module execution (run) or a serve request exceeds <ms>
+  --metrics           print a JSON run report to stdout (serve: after shutdown)
+  --allow-net[=<list>] allow outbound network access (all, or comma-separated host[:port] rules)
+  --deny-net[=<list>]  deny outbound network access (all, or comma-separated host[:port] rules)
   -A, --allow-all     allow all permissions (currently network)
-  -h, --help          print this help";
+  -h, --help          print this help
+
+serve options:
+  --listen <ip:port>  bind address (default: 127.0.0.1:8080; port 0 picks a free port)
+                      Workers share the port with SO_REUSEPORT; each worker owns
+                      its own runtime and evaluates its own entry module.
+                      --allow-net/--deny-net/-A govern outbound fetch() only,
+                      not the --listen address.";
 
 /// Result of parsing the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     /// `sinter run ...`
     Run(RunArgs),
+    /// `sinter serve ...`
+    Serve(ServeArgs),
     /// `sinter --help`
     Help,
 }
@@ -77,6 +97,46 @@ impl RunArgs {
         std::thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
             .min(MAX_WORKERS)
+    }
+}
+
+/// Parsed arguments of the opt-in `sinter serve` HTTP ingress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServeArgs {
+    /// Entry module path. It must default-export a request handler function.
+    pub entry: PathBuf,
+    /// Address every worker binds with `SO_REUSEPORT` (port 0 picks a free
+    /// port once on the main thread and shares it across workers).
+    pub listen: SocketAddr,
+    /// Number of per-core worker runtimes (default: 1). Each worker evaluates
+    /// its own copy of the module graph and owns one listening socket.
+    pub workers: usize,
+    /// Print a JSON lifecycle report to stdout after graceful shutdown.
+    pub metrics: bool,
+    /// Optional on-disk compile cache directory.
+    pub cache_dir: Option<PathBuf>,
+    /// Explicit process-wide JIT mode.
+    pub jit: Option<JitMode>,
+    /// Optional wall-clock budget for startup module evaluation and for each
+    /// request handler to settle (synchronous JS loops are not preempted).
+    pub timeout: Option<Duration>,
+    /// Outbound permission snapshot handed to every worker runtime; the
+    /// `--listen` address itself is operator-controlled and not gated by it.
+    pub permissions: Permissions,
+}
+
+impl ServeArgs {
+    /// Default worker count for `sinter serve`: a single runtime, so module
+    /// state is not silently duplicated across workers unless requested.
+    #[must_use]
+    pub const fn default_workers() -> usize {
+        1
+    }
+
+    /// Default listen address (`127.0.0.1:8080`).
+    #[must_use]
+    pub fn default_listen() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 8080))
     }
 }
 
@@ -135,44 +195,76 @@ where
     let _program = iter.next();
     let command = iter
         .next()
-        .ok_or_else(|| ArgsError::new("missing command (expected `run`)"))?;
+        .ok_or_else(|| ArgsError::new("missing command (expected `run` or `serve`)"))?;
     let Some(command) = command.to_str() else {
         return Err(ArgsError::new("command is not valid UTF-8"));
     };
     if is_help(command) {
         return Ok(Invocation::Help);
     }
-    if command != "run" {
-        return Err(ArgsError::new(format!(
-            "unknown command `{command}` (expected `run`)"
-        )));
-    }
-    parse_run_args(iter)
+    let command = match command {
+        "run" => Command::Run,
+        "serve" => Command::Serve,
+        other => {
+            return Err(ArgsError::new(format!(
+                "unknown command `{other}` (expected `run` or `serve`)"
+            )));
+        }
+    };
+    parse_command_args(command, iter)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Run,
+    Serve,
 }
 
 fn is_help(argument: &str) -> bool {
     argument == "-h" || argument == "--help"
 }
 
-fn parse_run_args<I>(args: I) -> Result<Invocation, ArgsError>
+/// Options shared by `run` and `serve`, before command-specific defaults and
+/// validation are applied.
+struct ParsedOptions {
+    entry: Option<PathBuf>,
+    workers: usize,
+    metrics: bool,
+    cache_dir: Option<PathBuf>,
+    jit: Option<JitMode>,
+    timeout: Option<Duration>,
+    allow_all: bool,
+    net_allow: NetRuleSet,
+    net_deny: NetRuleSet,
+    listen: Option<SocketAddr>,
+}
+
+fn parse_command_args<I>(command: Command, args: I) -> Result<Invocation, ArgsError>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut entry: Option<PathBuf> = None;
-    let mut workers = RunArgs::default_workers();
-    let mut metrics = false;
-    let mut cache_dir: Option<PathBuf> = None;
-    let mut jit: Option<JitMode> = None;
-    let mut timeout: Option<Duration> = None;
-    let mut allow_all = false;
-    let mut net_allow = NetRuleSet::empty();
-    let mut net_deny = NetRuleSet::empty();
+    let default_workers = match command {
+        Command::Run => RunArgs::default_workers(),
+        Command::Serve => ServeArgs::default_workers(),
+    };
+    let mut options = ParsedOptions {
+        entry: None,
+        workers: default_workers,
+        metrics: false,
+        cache_dir: None,
+        jit: None,
+        timeout: None,
+        allow_all: false,
+        net_allow: NetRuleSet::empty(),
+        net_deny: NetRuleSet::empty(),
+        listen: None,
+    };
 
     let mut args = args.into_iter();
     let mut positional_only = false;
     while let Some(argument) = args.next() {
         if positional_only {
-            set_entry(&mut entry, argument)?;
+            set_entry(&mut options.entry, argument)?;
             continue;
         }
         let Some(text) = argument.to_str() else {
@@ -181,7 +273,7 @@ where
             if argument.to_string_lossy().starts_with('-') {
                 return Err(ArgsError::new("option is not valid UTF-8"));
             }
-            set_entry(&mut entry, argument)?;
+            set_entry(&mut options.entry, argument)?;
             continue;
         };
         if text == "--" {
@@ -192,7 +284,7 @@ where
             return Ok(Invocation::Help);
         }
         if !text.starts_with('-') || text == "-" {
-            set_entry(&mut entry, argument)?;
+            set_entry(&mut options.entry, argument)?;
             continue;
         }
 
@@ -200,69 +292,103 @@ where
         match flag {
             "--workers" => {
                 let value = option_value(flag, inline_value, &mut args)?;
-                workers = parse_workers(&value)?;
+                options.workers = parse_workers(&value)?;
             }
             "--cache-dir" => {
                 let value = option_value_os(flag, inline_value, &mut args)?;
                 if value.is_empty() {
                     return Err(ArgsError::new("--cache-dir requires a non-empty path"));
                 }
-                cache_dir = Some(PathBuf::from(value));
+                options.cache_dir = Some(PathBuf::from(value));
             }
             "--jit" => {
                 let value = option_value(flag, inline_value, &mut args)?;
-                jit = Some(parse_jit(&value)?);
+                options.jit = Some(parse_jit(&value)?);
             }
             "--timeout-ms" => {
                 let value = option_value(flag, inline_value, &mut args)?;
-                timeout = Some(parse_timeout_ms(&value)?);
+                options.timeout = Some(parse_timeout_ms(&value)?);
             }
             "--metrics" => {
                 if inline_value.is_some() {
                     return Err(ArgsError::new("--metrics does not take a value"));
                 }
-                metrics = true;
+                options.metrics = true;
             }
             "--allow-all" | "-A" => {
                 if inline_value.is_some() {
                     return Err(ArgsError::new(format!("{flag} does not take a value")));
                 }
-                allow_all = true;
+                options.allow_all = true;
             }
             "--allow-net" => match inline_value {
-                None => net_allow.extend(NetRuleSet::any()),
-                Some(value) => net_allow.extend(parse_net_rules(flag, value)?),
+                None => options.net_allow.extend(NetRuleSet::any()),
+                Some(value) => {
+                    options.net_allow.extend(parse_net_rules(flag, value)?);
+                }
             },
             "--deny-net" => match inline_value {
-                None => net_deny.extend(NetRuleSet::any()),
-                Some(value) => net_deny.extend(parse_net_rules(flag, value)?),
+                None => options.net_deny.extend(NetRuleSet::any()),
+                Some(value) => {
+                    options.net_deny.extend(parse_net_rules(flag, value)?);
+                }
             },
+            "--listen" if command == Command::Serve => {
+                let value = option_value(flag, inline_value, &mut args)?;
+                options.listen = Some(parse_listen(&value)?);
+            }
             _ => {
                 return Err(ArgsError::new(format!("unknown option `{flag}`")));
             }
         }
     }
 
-    let entry = entry.ok_or_else(|| ArgsError::new("missing entry module"))?;
+    let entry = options
+        .entry
+        .ok_or_else(|| ArgsError::new("missing entry module"))?;
+    let permissions = finish_permissions(options.allow_all, options.net_allow, options.net_deny);
+    match command {
+        Command::Run => Ok(Invocation::Run(RunArgs {
+            entry,
+            workers: options.workers,
+            metrics: options.metrics,
+            cache_dir: options.cache_dir,
+            jit: options.jit,
+            timeout: options.timeout,
+            permissions,
+        })),
+        Command::Serve => Ok(Invocation::Serve(ServeArgs {
+            entry,
+            listen: options.listen.unwrap_or_else(ServeArgs::default_listen),
+            workers: options.workers,
+            metrics: options.metrics,
+            cache_dir: options.cache_dir,
+            jit: options.jit,
+            timeout: options.timeout,
+            permissions,
+        })),
+    }
+}
+
+fn finish_permissions(allow_all: bool, net_allow: NetRuleSet, net_deny: NetRuleSet) -> Permissions {
     let net = if allow_all {
         NetPermissions::new(NetRuleSet::any(), net_deny)
     } else {
         NetPermissions::new(net_allow, net_deny)
     };
-    let permissions = if allow_all {
+    if allow_all {
         Permissions::allow_all().with_net(net)
     } else {
         Permissions::deny_all().with_net(net)
-    };
-    Ok(Invocation::Run(RunArgs {
-        entry,
-        workers,
-        metrics,
-        cache_dir,
-        jit,
-        timeout,
-        permissions,
-    }))
+    }
+}
+
+fn parse_listen(value: &str) -> Result<SocketAddr, ArgsError> {
+    SocketAddr::from_str(value).map_err(|error| {
+        ArgsError::new(format!(
+            "invalid value `{value}` for --listen (expected <ip>:<port>): {error}"
+        ))
+    })
 }
 
 /// Parses the comma-separated rule list of `--allow-net` / `--deny-net`.
@@ -777,6 +903,123 @@ mod tests {
             DenyReason::ExplicitDeny
         );
         assert!(env_layout.permissions.check_net(&loopback).is_ok());
+    }
+
+    #[test]
+    fn serve_uses_loopback_defaults_and_accepts_all_common_options() {
+        let Invocation::Serve(serve) = parse(&["sinter", "serve", "entry.ts"]).expect("parse")
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(serve.entry, PathBuf::from("entry.ts"));
+        assert_eq!(serve.listen, SocketAddr::from(([127, 0, 0, 1], 8080)));
+        assert_eq!(serve.workers, 1);
+        assert!(!serve.metrics);
+        assert_eq!(serve.cache_dir, None);
+        assert_eq!(serve.jit, None);
+        assert_eq!(serve.timeout, None);
+        assert_eq!(serve.permissions, Permissions::deny_all());
+
+        let Invocation::Serve(serve) = parse(&[
+            "sinter",
+            "serve",
+            "--listen=[::1]:9000",
+            "--workers=3",
+            "--cache-dir",
+            "/tmp/cache",
+            "--jit=on",
+            "--timeout-ms",
+            "750",
+            "--metrics",
+            "--allow-net=example.com:443",
+            "--deny-net=127.0.0.1",
+            "server.ts",
+        ])
+        .expect("parse serve") else {
+            panic!("expected serve");
+        };
+        assert_eq!(serve.entry, PathBuf::from("server.ts"));
+        assert_eq!(
+            serve.listen,
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 9000))
+        );
+        assert_eq!(serve.workers, 3);
+        assert!(serve.metrics);
+        assert_eq!(serve.cache_dir, Some(PathBuf::from("/tmp/cache")));
+        assert_eq!(serve.jit, Some(JitMode::Enabled));
+        assert_eq!(serve.timeout, Some(Duration::from_millis(750)));
+        let allowed = NetTarget::new("example.com", 443).expect("target");
+        let denied = NetTarget::new("127.0.0.1", 80).expect("target");
+        assert!(serve.permissions.check_net(&allowed).is_ok());
+        assert_eq!(
+            serve.permissions.check_net(&denied).unwrap_err().reason(),
+            DenyReason::ExplicitDeny
+        );
+    }
+
+    #[test]
+    fn serve_flag_is_only_valid_for_the_serve_command() {
+        for (args, needle) in [
+            (&["sinter", "serve"][..], "missing entry"),
+            (&["sinter", "serve", "--listen"][..], "requires a value"),
+            (
+                &["sinter", "serve", "--listen", "not-an-address", "a.ts"][..],
+                "--listen",
+            ),
+            (
+                &["sinter", "serve", "--listen=localhost:8080", "a.ts"][..],
+                "--listen",
+            ),
+            (
+                &["sinter", "serve", "--listen=127.0.0.1", "a.ts"][..],
+                "--listen",
+            ),
+            (&["sinter", "serve", "--listen=", "a.ts"][..], "--listen"),
+            (
+                &["sinter", "run", "--listen=127.0.0.1:8080", "a.ts"][..],
+                "unknown option",
+            ),
+        ] {
+            let error = parse(args).expect_err(&format!("{args:?} should fail"));
+            assert!(
+                error.to_string().contains(needle),
+                "{args:?}: expected `{needle}` in `{error}`"
+            );
+        }
+
+        // `--listen` is not consumed by a following bare `--allow-net`, and
+        // workers/timeout validation is shared with `run`.
+        let Invocation::Serve(serve) = parse(&[
+            "sinter",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--workers",
+            "2",
+            "entry.ts",
+        ])
+        .expect("parse serve") else {
+            panic!("expected serve");
+        };
+        assert_eq!(serve.listen, SocketAddr::from(([127, 0, 0, 1], 0)));
+        assert_eq!(serve.workers, 2);
+        assert_eq!(serve.permissions, Permissions::deny_all());
+
+        let error = parse(&["sinter", "serve", "--workers", "0", "a.ts"]).expect_err("zero");
+        assert!(error.to_string().contains("at least 1"), "{error}");
+        let error = parse(&["sinter", "serve", "--workers", "65", "a.ts"]).expect_err("too many");
+        assert!(error.to_string().contains("at most"), "{error}");
+    }
+
+    #[test]
+    fn serve_accepts_ephemeral_ipv4_and_help() {
+        let Invocation::Serve(serve) =
+            parse(&["sinter", "serve", "--listen", "127.0.0.1:0", "a.ts"]).expect("parse serve")
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(serve.listen, SocketAddr::from(([127, 0, 0, 1], 0)));
+        assert_eq!(parse(&["sinter", "serve", "--help"]), Ok(Invocation::Help));
     }
 
     #[cfg(unix)]

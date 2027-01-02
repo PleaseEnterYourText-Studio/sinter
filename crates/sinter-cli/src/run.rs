@@ -59,6 +59,13 @@ pub enum CliError {
     },
     /// `sinter-ts` refused to resolve/compile the module graph.
     Load(LoaderError),
+    /// `sinter serve` could not bind its listening socket.
+    Bind {
+        /// Address that failed to bind.
+        address: std::net::SocketAddr,
+        /// Underlying socket error.
+        source: std::io::Error,
+    },
     /// Invalid runtime configuration (for example zero workers).
     Config(String),
     /// One or more workers failed; messages are prefixed with the worker index.
@@ -72,6 +79,9 @@ impl std::fmt::Display for CliError {
                 write!(formatter, "failed to {context}: {source}")
             }
             Self::Load(error) => write!(formatter, "failed to load modules: {error}"),
+            Self::Bind { address, source } => {
+                write!(formatter, "failed to bind {address}: {source}")
+            }
             Self::Config(message) => write!(formatter, "invalid configuration: {message}"),
             Self::WorkerFailures(messages) => {
                 write!(formatter, "worker failures: {}", messages.join("; "))
@@ -83,7 +93,7 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::Bind { source, .. } => Some(source),
             Self::Load(error) => Some(error),
             Self::Config(_) | Self::WorkerFailures(_) => None,
         }
@@ -177,7 +187,7 @@ pub fn report_json(report: &RunReport) -> String {
 ///
 /// `VmHWM` is the kernel-tracked high-water mark of the resident set, so it
 /// captures worker peaks even though it is sampled after they joined.
-fn process_rss_peak_kb() -> Option<u64> {
+pub(crate) fn process_rss_peak_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     status.lines().find_map(|line| {
         let rest = line.strip_prefix("VmHWM:")?;
@@ -300,7 +310,7 @@ pub fn run(args: &RunArgs) -> Result<RunReport, CliError> {
 }
 
 /// Compiles the entry graph with `sinter-ts` and maps it into plain host data.
-fn load_host_graph(
+pub(crate) fn load_host_graph(
     root: &Path,
     entry: &Path,
     cache_dir: Option<&Path>,
@@ -435,7 +445,7 @@ fn timeout_error() -> SinterError {
     }
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_owned()
     } else if let Some(message) = payload.downcast_ref::<String>() {

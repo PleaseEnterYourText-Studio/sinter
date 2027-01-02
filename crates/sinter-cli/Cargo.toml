@@ -17,6 +17,12 @@ sinter-ts = { path = "../sinter-ts" }
 sinter-web = { path = "../sinter-web" }
 sinter-node-lite = { path = "../sinter-node-lite" }
 serde_json.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio.workspace = true
+socket2.workspace = true
+http-body-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+libc.workspace = true

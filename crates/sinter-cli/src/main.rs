@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use sinter_cli::{Invocation, USAGE, parse_args_os, report_json, run};
+use sinter_cli::{Invocation, USAGE, parse_args_os, report_json, run, serve, serve_report_json};
 
 fn main() -> ExitCode {
     // `args_os` keeps non-UTF-8 entry paths intact instead of panicking in
@@ -17,6 +17,18 @@ fn main() -> ExitCode {
             Ok(report) => {
                 if run_args.metrics {
                     println!("{}", report_json(&report));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Invocation::Serve(serve_args)) => match serve(&serve_args) {
+            Ok(report) => {
+                if serve_args.metrics {
+                    println!("{}", serve_report_json(&report));
                 }
                 ExitCode::SUCCESS
             }

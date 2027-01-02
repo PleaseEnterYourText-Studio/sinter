@@ -38,10 +38,26 @@ libc = "=0.2.192"
 # yanked. The whole dependency tree is in the offline cache (idna 1.1.0
 # pulls in icu 2.x). Re-evaluate the pin when the toolchain or cache changes.
 url = "=2.5.9"
-# Verified 2027-01-01: bytes 1.11.1 (rust-version 1.57, MIT, no mandatory
+# Verified 2027-01-02: bytes 1.11.1 (rust-version 1.57, MIT, no mandatory
 # dependencies; already unpacked in the offline cache together with the
 # 1.12.1 archive). Used by `CompletionValue::Bytes`.
 bytes = "=1.11.1"
+# Verified 2027-01-02 (crates.io metadata + local offline cache, Week 9
+# handoff): hyper 1.11.1 (MIT, rust-version 1.63) and hyper-util 0.1.21
+# (MIT, rust-version 1.85) back the opt-in `sinter serve` HTTP/1.1 ingress.
+# Only `sinter-cli` uses them; `sinter-core` stays free of HTTP/tokio deps
+# (`scripts/check-deps.py` enforces the direction).
+hyper = { version = "=1.11.1", features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+# Verified 2027-01-02: tokio 1.53.2 (MIT, rust-version 1.71), mio 1.2.4
+# (MIT, rust-version 1.71; resolved transitively by tokio), socket2 0.6.5
+# (MIT OR Apache-2.0, rust-version 1.70), http-body-util 0.1.5 (MIT,
+# rust-version 1.61). `signal` + `macros` are only used for graceful
+# SIGINT/SIGTERM shutdown of `sinter serve`; hyper requires bytes ^1.2, which
+# the workspace's 1.11.1 pin satisfies.
+tokio = { version = "=1.53.2", features = ["rt", "net", "time", "sync", "signal", "macros"] }
+socket2 = { version = "=0.6.5", features = ["all"] }
+http-body-util = "=0.1.5"
 # Verified 2027-01-01: serde 1.0.230 / serde_json 1.0.158 (both rust-version
 # 1.71) and tempfile 3.27.0 (rust-version 1.63), MIT OR Apache-2.0.
 serde = { version = "=1.0.230", features = ["derive"] }

@@ -15,7 +15,10 @@
 #      `PermissionDenied` and makes zero requests;
 #   5. `--allow-net=127.0.0.1:<port>` allows the first hop but blocks a 302
 #      redirect to an unauthorized port (`PermissionDenied`, zero requests to
-#      the redirected target).
+#      the redirected target);
+#   6. opt-in `sinter serve` (2 workers, ephemeral port, `--metrics`): serves
+#      handler responses, returns 404 for an unknown path, shuts down cleanly
+#      on SIGTERM and reports owner-thread/drop invariants.
 #
 # Usage:
 #   scripts/smoke-cli.sh
@@ -388,11 +391,95 @@ EOF
     fi
 }
 
+# ------------------------------------------------------- scenario 6: serve --
+scenario_serve_http() {
+    mkdir -p "$WORK/serve"
+    cat > "$WORK/serve/entry.ts" <<'EOF'
+export default function handler(request: Request): Response {
+    const url = new URL(request.url);
+    if (url.pathname === '/ping') {
+        return new Response('serve-pong', { headers: { 'x-served-by': 'sinter' } });
+    }
+    return new Response('not found', { status: 404 });
+}
+EOF
+
+    local err_log="$WORK/serve/stderr.log"
+    local out_log="$WORK/serve/stdout.log"
+    local SERVE_PID=""
+    trap 'if [[ -n "${SERVE_PID:-}" ]]; then kill "$SERVE_PID" 2>/dev/null || true; wait "$SERVE_PID" 2>/dev/null || true; fi' EXIT
+
+    "$BIN" serve --workers 2 --listen 127.0.0.1:0 --metrics "$WORK/serve/entry.ts" \
+        >"$out_log" 2>"$err_log" &
+    SERVE_PID=$!
+
+    local addr=""
+    for _ in $(seq 1 300); do
+        if grep -q 'listening on http://' "$err_log" 2>/dev/null; then
+            addr="$(grep -o 'http://[^ ]*' "$err_log" | head -1)"
+            break
+        fi
+        if ! kill -0 "$SERVE_PID" 2>/dev/null; then
+            echo "sinter serve exited before listening" >&2
+            cat "$err_log" >&2 || true
+            return 1
+        fi
+        sleep 0.05
+    done
+    if [[ -z "$addr" ]]; then
+        echo "sinter serve did not report its listen address" >&2
+        cat "$err_log" >&2 || true
+        return 1
+    fi
+
+    python3 - "$addr" <<'PY'
+import sys
+import urllib.error
+import urllib.request
+
+base = sys.argv[1]
+with urllib.request.urlopen(base + "/ping", timeout=5) as response:
+    assert response.status == 200, response.status
+    assert response.headers.get("x-served-by") == "sinter", response.headers
+    body = response.read().decode("utf-8")
+    assert body == "serve-pong", body
+try:
+    urllib.request.urlopen(base + "/missing", timeout=5)
+except urllib.error.HTTPError as error:
+    assert error.code == 404, error.code
+else:
+    raise AssertionError("expected 404 for /missing")
+PY
+
+    kill -TERM "$SERVE_PID"
+    if ! wait "$SERVE_PID"; then
+        echo "sinter serve did not exit cleanly on SIGTERM" >&2
+        cat "$err_log" >&2 || true
+        return 1
+    fi
+    SERVE_PID=""
+
+    python3 - "$out_log" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+assert data["schema"] == "sinter-serve-v1", data
+assert data["workers"] == 2, data
+assert data["requests"] == 2, data
+for worker in data["per_worker"]:
+    assert worker["handler_thread_owner"] is True, worker
+    assert worker["runtime_drop_thread_owner"] is True, worker
+PY
+}
+
 run_scenario "fetch + --metrics (2 workers)" scenario_fetch_metrics
 run_scenario "AbortSignal rejection (2 workers)" scenario_abort_error
 run_scenario ".tsx + node builtins + disk cache (2 workers)" scenario_tsx_and_cache
 run_scenario "default-deny network permission (2 workers)" scenario_default_deny_network
 run_scenario "redirect to unauthorized target blocked" scenario_redirect_cross_target_denied
+run_scenario "serve HTTP ingress + graceful SIGTERM (2 workers)" scenario_serve_http
 
 echo
 echo "Smoke summary: ${passed} passed, ${failed} failed"
