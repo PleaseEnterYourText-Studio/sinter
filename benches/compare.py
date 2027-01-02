@@ -8,7 +8,8 @@ Runs the SAME pure-ESM workload (``benches/workload/route_handler.mjs``) on:
 * ``sinter run --allow-net=127.0.0.1:<port> --workers N --jit on  --metrics``
   (debug and release binaries, and each ``N`` in the ``--workers`` matrix)
 * Node.js 22 (``node``)
-* Bun (reported as ``N/A (not installed)`` when missing)
+* Bun (``bun`` on ``PATH``, or the installer default ``~/.bun/bin/bun``;
+  reported as ``N/A (not installed)`` when missing)
 
 The ``--workers`` matrix defaults to ``1``; passing ``--workers 1,2`` measures
 every listed worker count for each sinter profile/JIT mode and keeps a
@@ -273,6 +274,22 @@ def tool_version(command: list[str]) -> str | None:
         return None
     text = (completed.stdout or completed.stderr).strip().splitlines()
     return text[0].strip() if text else None
+
+
+def find_bun() -> str | None:
+    """Locates Bun via PATH, falling back to its installer default directory.
+
+    Bun's installer puts the binary at ``~/.bun/bin/bun`` and only adds that
+    directory to interactive shell profiles, so non-login shells (CI, scripts)
+    can have Bun installed yet not see it on PATH.
+    """
+    found = shutil.which("bun")
+    if found:
+        return found
+    fallback = Path.home() / ".bun" / "bin" / "bun"
+    if fallback.is_file() and os.access(fallback, os.X_OK):
+        return str(fallback)
+    return None
 
 
 def write_entry(workdir: Path, name: str, io_url: str, report_url: str, label: str, iterations: int) -> Path:
@@ -678,7 +695,7 @@ def main(argv: list[str]) -> int:
         }
         node_bin = shutil.which("node")
         node_version = tool_version([node_bin, "--version"]) if node_bin else None
-        bun_bin = shutil.which("bun")
+        bun_bin = find_bun()
         bun_version = tool_version([bun_bin, "--version"]) if bun_bin else None
         result["host"]["sinter"] = {
             profile: str(binary) for profile, binary in profile_bins.items()
