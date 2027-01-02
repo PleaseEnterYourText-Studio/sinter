@@ -16,6 +16,9 @@
 //!   `OpState` borrow is held. The runtime detects reentrancy with
 //!   `try_borrow_mut` and turns it into a JavaScript `Error` instead of a
 //!   panic.
+//! * A panic in dispatch is caught at the op boundary and reported to
+//!   JavaScript as an `Error` named after the op and panic message; it must
+//!   never unwind into the VM (which aborts the process).
 //! * Synchronous ops return [`OpResult::Sync`]. Asynchronous ops create a
 //!   pending promise with [`OpInvocation::create_pending_promise`], hand the
 //!   returned id (and a clone of [`OpInvocation::completion_sender`]) to the

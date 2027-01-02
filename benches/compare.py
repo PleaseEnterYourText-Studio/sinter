@@ -227,6 +227,11 @@ def summarize(values: list[float], unit: str = "ms") -> dict:
 
 PROFILES = ("debug", "release")
 
+# Mirrors `MAX_WORKERS` in crates/sinter-cli/src/args.rs: each sinter worker
+# owns a full runtime, so reject values the CLI would refuse before running
+# the benchmark matrix.
+MAX_SINTER_WORKERS = 64
+
 
 def locate_sinter(profile: str, *, allow_legacy_override: bool = True) -> Path:
     env_key = "SINTER_RELEASE_BIN" if profile == "release" else "SINTER_DEBUG_BIN"
@@ -566,7 +571,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--workers",
         default="1",
-        help="comma-separated sinter --workers matrix (default 1), e.g. 1,2",
+        help="comma-separated sinter --workers matrix, entries 1..=64 (default 1), e.g. 1,2",
     )
     parser.add_argument(
         "--timeout",
@@ -585,12 +590,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="raw JSON report path (default benches/results/latest.json)",
     )
     args = parser.parse_args(argv)
+    worker_tokens = [item.strip() for item in args.workers.split(",")]
+    if any(not item for item in worker_tokens):
+        parser.error("--workers must be a comma-separated list of integers without empty entries")
     try:
-        worker_list = [int(item.strip()) for item in args.workers.split(",") if item.strip()]
+        worker_list = [int(item) for item in worker_tokens]
     except ValueError:
-        parser.error("--workers must be a comma-separated list of positive integers")
-    if not worker_list or any(value < 1 for value in worker_list):
-        parser.error("--workers must be a comma-separated list of positive integers")
+        parser.error(
+            f"--workers entries must be integers in 1..={MAX_SINTER_WORKERS}"
+        )
+    if not worker_list or any(
+        value < 1 or value > MAX_SINTER_WORKERS for value in worker_list
+    ):
+        parser.error(
+            f"--workers entries must be integers in 1..={MAX_SINTER_WORKERS}"
+        )
     if len(set(worker_list)) != len(worker_list):
         parser.error("--workers must not contain duplicate values")
     args.worker_list = worker_list
@@ -643,7 +657,9 @@ def main(argv: list[str]) -> int:
             "percentile_method": "nearest-rank",
             "percentile_note": (
                 "cold start percentiles are over `samples` runs; request latency "
-                "percentiles are over `samples * iterations` requests"
+                "percentiles are over `samples * iterations * workers` requests "
+                "(workers is the runtime point's worker count: 1 for Node/Bun "
+                "baselines and for the default single-worker sinter point)"
             ),
             "io": {
                 "server": "python http.server ThreadingHTTPServer (127.0.0.1)",

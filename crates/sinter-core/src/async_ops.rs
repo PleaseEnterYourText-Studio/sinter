@@ -576,6 +576,37 @@ impl PendingPromises {
         aborted
     }
 
+    /// Monotonic id that the next [`Self::register`] call will receive.
+    ///
+    /// Used as a watermark for registration rollback: every promise
+    /// registered afterwards has an id at or above this value.
+    pub(crate) fn id_watermark(&self) -> u32 {
+        self.next_id
+    }
+
+    /// Removes every pending promise registered with an id at or above
+    /// `first_id` and returns their roots so the caller releases them after
+    /// the table borrow ends.
+    ///
+    /// Used to roll back an async op started by an extension registration
+    /// that failed. Ids are not rewound, and completions that arrive later
+    /// for a removed id are ignored by settlement (`take` returns `None`).
+    /// Cancellable entries have their [`AbortHandle`] aborted first so
+    /// cooperating workers stop early.
+    pub(crate) fn rollback_from(&mut self, first_id: u32) -> Vec<CellRoot<Promise>> {
+        let removed: Vec<(u32, PendingEntry)> =
+            self.entries.extract_if(|id, _| *id >= first_id).collect();
+        for (_, entry) in &removed {
+            if entry.abort.is_some() {
+                self.cancellable -= 1;
+            }
+            if let Some(abort) = &entry.abort {
+                abort.abort();
+            }
+        }
+        removed.into_iter().map(|(_, entry)| entry.root).collect()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

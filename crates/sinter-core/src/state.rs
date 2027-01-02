@@ -76,21 +76,32 @@ impl OpState {
     /// Drops every resource and extension created since
     /// [`Self::begin_transaction`] and ends the transaction.
     ///
-    /// Resources are dropped before extensions, matching [`Drop`]. Entries
-    /// that existed before the transaction and were removed or replaced while
-    /// it ran are not restored — ownership of those values already moved to
-    /// the caller that removed them — and in-place mutations through
-    /// [`Self::get_mut`] / [`Self::extension_mut`] are not undone.
+    /// All created entries are detached from the maps before any destructor
+    /// runs, so a panicking `Drop` cannot leave the table half rolled back;
+    /// remaining detached values are still dropped during unwinding (a second
+    /// panicking destructor aborts, as anywhere in Rust). Resources are
+    /// dropped before extensions, matching [`Drop`].
+    ///
+    /// Entries that existed before the transaction and were removed or
+    /// replaced while it ran are not restored — ownership of those values
+    /// already moved to the caller that removed them — and in-place mutations
+    /// through [`Self::get_mut`] / [`Self::extension_mut`] are not undone.
     pub(crate) fn rollback_transaction(&mut self) {
         let Some(created) = self.transaction_created.take() else {
             return;
         };
-        for rid in created.resources {
-            self.resources.remove(&rid);
-        }
-        for name in created.extensions {
-            self.extensions.remove(&name);
-        }
+        let resources: Vec<Box<dyn Any>> = created
+            .resources
+            .iter()
+            .filter_map(|rid| self.resources.remove(rid))
+            .collect();
+        let extensions: Vec<Box<dyn Any>> = created
+            .extensions
+            .iter()
+            .filter_map(|name| self.extensions.remove(name))
+            .collect();
+        drop(resources);
+        drop(extensions);
     }
 
     /// Stores a Rust resource and returns its new `rid`.
@@ -342,6 +353,65 @@ mod tests {
         // Resource ids stay monotonic across rollback: the rolled-back rid is
         // never handed out again.
         assert!(state.put(0u32) > created_rid);
+    }
+
+    #[test]
+    fn transaction_rollback_leaves_replaced_and_removed_entries_as_the_caller_left_them() {
+        // Rollback only removes entries created during the transaction. A
+        // pre-existing entry that the transaction replaced (or removed) is
+        // not restored, because `set_extension` handed ownership of the old
+        // value to the caller; this test pins that documented contract.
+        let mut state = OpState::new();
+        let _ = state.set_extension("replaced", 1u32);
+        let baseline_rid = state.put(String::from("kept"));
+
+        state.begin_transaction();
+        assert_eq!(state.set_extension("replaced", 2u32), Some(1));
+        assert!(state.remove(baseline_rid));
+        state.rollback_transaction();
+
+        assert_eq!(state.extension::<u32>("replaced"), Some(&2));
+        assert!(!state.contains(baseline_rid));
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn transaction_rollback_clears_the_table_when_a_resource_drop_panics() {
+        struct PanickingDrop;
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                panic!("resource drop boom");
+            }
+        }
+
+        let mut state = OpState::new();
+        let baseline = state.put(7u32);
+        state.begin_transaction();
+        let created = state.put(PanickingDrop);
+        let _ = state.set_extension("created", 1u32);
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.rollback_transaction();
+        }))
+        .expect_err("panicking destructor must propagate");
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
+        assert!(
+            message.contains("resource drop boom"),
+            "panic was: {message}"
+        );
+
+        // The table and transaction bookkeeping are clean despite the panic:
+        // only the pre-existing resource remains and a new transaction can
+        // start normally.
+        assert!(!state.contains(created));
+        assert!(state.contains(baseline));
+        assert!(state.extension::<u32>("created").is_none());
+        state.begin_transaction();
+        state.commit_transaction();
     }
 
     #[test]

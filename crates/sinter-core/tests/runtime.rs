@@ -1,7 +1,7 @@
 //! End-to-end tests for the single-threaded runtime core.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sinter_core::{
     AbortHandle, CompletionError, CompletionSendError, CompletionValue, DenyReason, Extension,
@@ -276,6 +276,176 @@ impl Extension for PanickingInitExtension {
         let _ = state.set_extension("panic_init_state", true);
         let _ = state.put(TrackedResource(Arc::clone(&self.drops)));
         panic!("on_init boom");
+    }
+}
+
+fn op_panic(_: &mut OpState, _: &mut OpInvocation<'_>) -> Result<OpResult, OpError> {
+    panic!("op probe panic");
+}
+
+/// A sync op whose implementation panics, exposed to JavaScript: the panic
+/// must surface as a catchable JavaScript error instead of aborting the
+/// process at the native-call boundary.
+struct PanicOpExtension;
+
+impl Extension for PanicOpExtension {
+    fn name(&self) -> &'static str {
+        "panic_op"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_panic", op_panic)]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.panicDemo = { boom: () => ops.op_panic() }; }"
+    }
+}
+
+/// Panicking op invoked from bootstrap: registration fails with an ordinary
+/// error (no process abort) and rolls back.
+struct PanicBootstrapExtension;
+
+impl Extension for PanicBootstrapExtension {
+    fn name(&self) -> &'static str {
+        "panic_bootstrap"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_panic", op_panic)]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.panicBootstrapLeak = ops.op_panic; ops.op_panic(); }"
+    }
+}
+
+/// Retries the same extension/op names as [`PanicBootstrapExtension`].
+struct RetryPanicBootstrapExtension;
+
+impl Extension for RetryPanicBootstrapExtension {
+    fn name(&self) -> &'static str {
+        "panic_bootstrap"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_panic", op_mul)]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.retryPanicBootstrap = { mul: (a, b) => ops.op_panic(a, b) }; }"
+    }
+}
+
+struct PanickingDropResource;
+
+impl Drop for PanickingDropResource {
+    fn drop(&mut self) {
+        panic!("resource drop boom");
+    }
+}
+
+/// Resource destructor panics while a failed registration is being rolled
+/// back: the cleanup must still free the op name and clear the table.
+struct DropPanicRollbackExtension;
+
+impl Extension for DropPanicRollbackExtension {
+    fn name(&self) -> &'static str {
+        "drop_panic_rollback"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_drop_panic_rollback", op_mul)]
+    }
+
+    fn on_init(&self, state: &mut OpState) {
+        let _ = state.set_extension("drop_panic_state", true);
+        let _ = state.put(PanickingDropResource);
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.dropPanicLeak = ops.op_drop_panic_rollback; throw new Error('drop panic bootstrap boom'); }"
+    }
+}
+
+/// Retries the same names as [`DropPanicRollbackExtension`] successfully.
+struct RetryDropPanicRollbackExtension;
+
+impl Extension for RetryDropPanicRollbackExtension {
+    fn name(&self) -> &'static str {
+        "drop_panic_rollback"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::sync("op_drop_panic_rollback", op_mul)]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.retryDropPanic = { mul: (a, b) => ops.op_drop_panic_rollback(a, b) }; }"
+    }
+}
+
+fn op_async_bootstrap(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let (promise_id, handle) = invocation.create_cancellable_pending_promise()?;
+    if let Some(slot) = state.extension::<Arc<Mutex<Option<AbortHandle>>>>("async_abort_slot") {
+        *slot.lock().expect("abort slot lock") = Some(handle);
+    }
+    let _ = state.set_extension("last_async_promise_id", promise_id);
+    Ok(OpResult::Async { promise_id })
+}
+
+/// Starts an async op during bootstrap and then throws: the pending promise
+/// must be rolled back along with its root and abort handle.
+struct AsyncBootstrapFailExtension {
+    slot: Arc<Mutex<Option<AbortHandle>>>,
+}
+
+impl Extension for AsyncBootstrapFailExtension {
+    fn name(&self) -> &'static str {
+        "async_bootstrap"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::asynchronous(
+            "op_async_bootstrap",
+            op_async_bootstrap,
+        )]
+    }
+
+    fn on_init(&self, state: &mut OpState) {
+        let _ = state.set_extension("async_abort_slot", Arc::clone(&self.slot));
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        r#"{ const ops = Deno.core.ops;
+        globalThis.asyncRollbackResults = [];
+        globalThis.asyncBootstrapLeak = ops.op_async_bootstrap;
+        globalThis.asyncBootstrapPromise = ops.op_async_bootstrap()
+            .then((value) => asyncRollbackResults.push(value));
+        throw new Error('async bootstrap boom'); }"#
+    }
+}
+
+/// Retries the same names as [`AsyncBootstrapFailExtension`] successfully.
+struct RetryAsyncBootstrapExtension;
+
+impl Extension for RetryAsyncBootstrapExtension {
+    fn name(&self) -> &'static str {
+        "async_bootstrap"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![OpDescriptor::asynchronous(
+            "op_async_bootstrap",
+            op_async_bootstrap,
+        )]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        "{ const ops = Deno.core.ops; globalThis.retryAsync = { start: () => ops.op_async_bootstrap() }; }"
     }
 }
 
@@ -618,6 +788,230 @@ fn panicking_on_init_rolls_back_before_resuming_the_panic() {
         .eval_script("add.js", "demo.add(20, 22)")
         .expect("eval");
     assert_eq!(value.as_i32(), 42);
+}
+
+#[test]
+fn op_panics_are_reported_as_javascript_errors_and_runtime_stays_usable() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(PanicOpExtension)
+        .expect("register panic op extension");
+
+    let message = core
+        .eval_script(
+            "panic.js",
+            r#"
+            (() => {
+                try {
+                    panicDemo.boom();
+                    return 'no-throw';
+                } catch (error) {
+                    return [
+                        error instanceof Error,
+                        error.message,
+                    ].join('|');
+                }
+            })()
+            "#,
+        )
+        .expect("eval");
+    let message = core.value_to_string(message).expect("to string");
+    assert!(
+        message.starts_with("true|"),
+        "panic must be caught as a JS Error: {message}"
+    );
+    assert!(
+        message.contains("op `op_panic` panicked: op probe panic"),
+        "unexpected panic message: {message}"
+    );
+
+    // The runtime survives the panic: scripts and further registrations work.
+    let value = core
+        .eval_script("after.js", "6 * 7")
+        .expect("eval after panic");
+    assert_eq!(value.as_i32(), 42);
+    core.register_extension(DemoExtension)
+        .expect("registration still works after an op panic");
+    let sum = core
+        .eval_script("add.js", "demo.add(20, 22)")
+        .expect("eval");
+    assert_eq!(sum.as_i32(), 42);
+}
+
+#[test]
+fn op_panic_during_bootstrap_rolls_back_registration_without_aborting() {
+    let mut core = RuntimeCore::new().expect("runtime");
+
+    let error = core
+        .register_extension(PanicBootstrapExtension)
+        .expect_err("op panic during bootstrap must fail registration");
+    assert!(
+        error.to_string().contains("panicked: op probe panic"),
+        "unexpected error: {error}"
+    );
+
+    assert!(core.ops().is_empty());
+    assert!(core.ops().get("op_panic").is_none());
+    assert!(core.extension_names().is_empty());
+    assert_eq!(core.pending_promise_count(), 0);
+    let typeof_deno = core.eval_script("pd.js", "typeof Deno").expect("eval");
+    assert_eq!(
+        core.value_to_string(typeof_deno).expect("to string"),
+        "undefined"
+    );
+    let leaked = core
+        .eval_script("pdl.js", "panicBootstrapLeak()")
+        .expect_err("leaked function from failed bootstrap must be inert");
+    assert!(leaked.to_string().contains("not registered"));
+
+    // Same names can be registered again on the same runtime.
+    core.register_extension(RetryPanicBootstrapExtension)
+        .expect("retry registers cleanly");
+    assert_eq!(core.extension_names(), &["panic_bootstrap"]);
+    let product = core
+        .eval_script("retry-panic.js", "retryPanicBootstrap.mul(6, 7)")
+        .expect("eval");
+    assert_eq!(product.as_i32(), 42);
+    let stale = core
+        .eval_script("stale-panic.js", "panicBootstrapLeak()")
+        .expect_err("earlier leaked function stays inactive");
+    assert!(stale.to_string().contains("not registered"));
+}
+
+#[test]
+fn resource_drop_panic_during_rollback_still_frees_op_names_and_state() {
+    let mut core = RuntimeCore::new().expect("runtime");
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        core.register_extension(DropPanicRollbackExtension)
+    }))
+    .expect_err("destructor panic during rollback must propagate");
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or_default();
+    assert!(
+        message.contains("resource drop boom"),
+        "panic was: {message}"
+    );
+
+    // The op registry and state were cleaned before the destructor panicked.
+    assert!(
+        core.ops().is_empty(),
+        "op registry must be rolled back first"
+    );
+    assert!(core.ops().get("op_drop_panic_rollback").is_none());
+    assert!(core.extension_names().is_empty());
+    assert_eq!(core.resource_count().expect("count"), 0);
+    let state_after = core
+        .with_op_state(|state| {
+            (
+                state.extension::<bool>("drop_panic_state").copied(),
+                state.allocated_count(),
+            )
+        })
+        .expect("op state");
+    assert_eq!(state_after, (None, 1));
+    let typeof_deno = core.eval_script("dp.js", "typeof Deno").expect("eval");
+    assert_eq!(
+        core.value_to_string(typeof_deno).expect("to string"),
+        "undefined"
+    );
+    let leaked = core
+        .eval_script("dpl.js", "dropPanicLeak(6, 7)")
+        .expect_err("leaked op from failed attempt must be inert");
+    assert!(leaked.to_string().contains("not registered"));
+
+    // The runtime is still usable and the op name is free again.
+    core.register_extension(RetryDropPanicRollbackExtension)
+        .expect("retry with the same op name succeeds");
+    assert_eq!(core.extension_names(), &["drop_panic_rollback"]);
+    assert!(core.ops().get("op_drop_panic_rollback").is_some());
+    let product = core
+        .eval_script("retry-dp.js", "retryDropPanic.mul(6, 7)")
+        .expect("eval");
+    assert_eq!(product.as_i32(), 42);
+    let stale = core
+        .eval_script("stale-dp.js", "dropPanicLeak(6, 7)")
+        .expect_err("earlier leaked function stays inactive");
+    assert!(stale.to_string().contains("not registered"));
+}
+
+#[test]
+fn failed_registration_rolls_back_pending_promises_and_ignores_stale_completions() {
+    let slot = Arc::new(Mutex::new(None));
+    let mut core = RuntimeCore::new().expect("runtime");
+
+    let error = core
+        .register_extension(AsyncBootstrapFailExtension {
+            slot: Arc::clone(&slot),
+        })
+        .expect_err("async bootstrap must fail");
+    assert!(
+        error.to_string().contains("async bootstrap boom"),
+        "unexpected error: {error}"
+    );
+    // The pending promise created during the failed registration was removed
+    // from the table (its root released) and its abort handle was signalled.
+    assert_eq!(core.pending_promise_count(), 0);
+    assert!(
+        slot.lock()
+            .expect("abort slot lock")
+            .as_ref()
+            .expect("op stored its abort handle")
+            .is_aborted(),
+        "rollback must abort pending ops started during registration"
+    );
+    assert!(core.ops().is_empty());
+    assert!(core.extension_names().is_empty());
+    let leaked = core
+        .eval_script("ab-leak.js", "asyncBootstrapLeak()")
+        .expect_err("leaked op must be inert after rollback");
+    assert!(leaked.to_string().contains("not registered"));
+
+    // A stale completion for the rolled-back promise id (first id issued in
+    // this runtime) is accepted by the channel but never settles anything.
+    let sender = core.completion_sender();
+    assert_eq!(
+        sender.try_fulfill(1, CompletionValue::Int(99)),
+        Ok(()),
+        "stale completion still reaches the channel"
+    );
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 0);
+    assert_eq!(core.pending_promise_count(), 0);
+    let results = core
+        .eval_script("ab-results.js", "asyncRollbackResults.length")
+        .expect("eval");
+    assert_eq!(results.as_i32(), 0);
+
+    // Retrying with the same extension/op names works; ids stay monotonic so
+    // the new promise gets a fresh id and the old completion cannot settle it.
+    core.register_extension(RetryAsyncBootstrapExtension)
+        .expect("retry registers cleanly");
+    core.eval_script(
+        "retry-async.js",
+        "globalThis.retryAsyncResults = []; retryAsync.start().then((v) => retryAsyncResults.push(v));",
+    )
+    .expect("eval");
+    assert_eq!(core.pending_promise_count(), 1);
+    let new_id = core
+        .with_op_state(|state| state.extension::<u32>("last_async_promise_id").copied())
+        .expect("op state")
+        .expect("async op recorded its promise id");
+    assert_eq!(new_id, 2, "pending ids stay monotonic across rollback");
+
+    // Replaying the old id again still settles nothing; the new id settles.
+    assert_eq!(sender.try_fulfill(1, CompletionValue::Int(98)), Ok(()));
+    assert_eq!(core.poll_event_loop().promises_settled, 0);
+    assert_eq!(core.pending_promise_count(), 1);
+    assert_eq!(sender.try_fulfill(new_id, CompletionValue::Int(42)), Ok(()));
+    assert_eq!(core.poll_event_loop().promises_settled, 1);
+    assert_eq!(core.pending_promise_count(), 0);
+    let results = core
+        .eval_script("retry-async-read.js", "retryAsyncResults.join(',')")
+        .expect("eval");
+    assert_eq!(core.value_to_string(results).expect("string"), "42");
 }
 
 #[test]

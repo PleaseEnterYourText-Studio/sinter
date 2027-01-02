@@ -205,7 +205,21 @@ impl OpCapture {
                 &self.completions,
                 Some(self.metrics.as_ref()),
             );
-            (self.dispatch)(&mut state, &mut invocation)
+            // Ops are extension-provided host code called from a native
+            // function that cannot unwind across the VM boundary: a panic
+            // escaping here would abort the whole process. Catch it and turn
+            // it into an ordinary JavaScript error instead, leaving the
+            // runtime alive.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (self.dispatch)(&mut state, &mut invocation)
+            })) {
+                Ok(result) => result,
+                Err(payload) => Err(OpError::internal(format!(
+                    "op `{}` panicked: {}",
+                    self.name,
+                    panic_payload_message(payload.as_ref())
+                ))),
+            }
         };
         match result {
             Ok(OpResult::Sync(value)) => Ok(value),
@@ -225,6 +239,15 @@ impl OpCapture {
             Err(error) => error.into_throw(vm),
         }
     }
+}
+
+/// Extracts a printable message from a caught panic payload.
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic payload")
 }
 
 /// Core runtime hosted on one thread.
@@ -345,16 +368,28 @@ impl RuntimeCore {
     /// extensions (their closures already captured them).
     ///
     /// Registration is transactional: if any step after the op names are
-    /// validated fails — a `bootstrap_js` throw or parse error, an `on_init`
-    /// panic, or a `bootstrap_js` op throwing — the runtime is restored to
-    /// its state before the call. Ops registered by this attempt are removed
-    /// from the registry (their names become registrable again), native
-    /// functions handed out during bootstrap are invalidated, and resources
-    /// or extension values written to [`OpState`] by `on_init`/bootstrap are
-    /// dropped again (entries that existed before the call and were removed
-    /// or replaced during it are not restored, because ownership already
-    /// moved to the code that removed them). A panic is resumed after
-    /// rollback.
+    /// validated fails — a `bootstrap_js` throw or parse error, a panic in
+    /// `on_init`, or a `bootstrap_js` op throwing — everything this attempt
+    /// created is rolled back: ops registered by the attempt are removed from
+    /// the registry (their names become registrable again), native functions
+    /// handed out during bootstrap are invalidated, resources and extension
+    /// entries written to [`OpState`] by `on_init`/bootstrap are dropped, and
+    /// pending promises created by async ops during registration are removed
+    /// (their abort handles are signalled first; a completion arriving later
+    /// for one of those ids is ignored). The temporary `Deno` namespace is
+    /// removed on success and on failure. Panics from `on_init` (and other
+    /// host code outside an op dispatch) are resumed after rollback; a panic
+    /// inside an op dispatch is caught at the op boundary and surfaces as a
+    /// JavaScript error, so it fails the registration like any other
+    /// bootstrap error.
+    ///
+    /// Entries that existed before the call and were removed or replaced
+    /// during it are not restored (ownership of those values already moved
+    /// to the caller that removed them), and in-place mutations through
+    /// [`OpState::get_mut`]/`OpState::extension_mut` are not undone. During
+    /// rollback the op registry is restored before any resource destructor
+    /// runs; if a destructor panics, the table has still been cleared of
+    /// every entry created by the failed attempt and the panic propagates.
     ///
     /// # Errors
     ///
@@ -378,11 +413,14 @@ impl RuntimeCore {
             (first_new < self.ops.len()).then_some(first_new)
         );
         let active = Rc::new(Cell::new(true));
+        let pending_watermark = self.pending.borrow().id_watermark();
 
         // Everything fallible runs behind one rollback boundary;
         // `catch_unwind` extends the boundary to panics from `on_init` or
-        // from an op invoked by the bootstrap script so the runtime is
-        // restored before the panic resumes.
+        // other host code reached during registration (panics inside an op
+        // dispatch are already turned into a JavaScript error by
+        // `OpCapture::invoke`) so the runtime is restored before a panic
+        // resumes.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<(), SinterError> {
                 if !indices.is_empty() {
@@ -424,26 +462,41 @@ impl RuntimeCore {
                 Ok(())
             }
             Ok(Err(error)) => {
-                self.rollback_extension_registration(first_new, &active);
+                self.rollback_extension_registration(first_new, &active, pending_watermark);
                 Err(error)
             }
             Err(payload) => {
-                self.rollback_extension_registration(first_new, &active);
+                self.rollback_extension_registration(first_new, &active, pending_watermark);
                 std::panic::resume_unwind(payload)
             }
         }
     }
 
     /// Undoes a failed [`Self::register_extension`] attempt: invalidates the
-    /// native functions bound for the attempt, drops resources and extension
-    /// values written since the transaction began, and restores the op
-    /// registry to `first_new`.
-    fn rollback_extension_registration(&mut self, first_new: usize, active: &Rc<Cell<bool>>) {
+    /// native functions bound for the attempt, restores the op registry to
+    /// `first_new`, drops pending promises created since `pending_watermark`,
+    /// and drops resources and extension values written since the transaction
+    /// began.
+    ///
+    /// Ordering matters: the op registry is restored first because it runs
+    /// no user code, so a panicking resource destructor during the later
+    /// `OpState` rollback cannot leave the registry dirty.
+    fn rollback_extension_registration(
+        &mut self,
+        first_new: usize,
+        active: &Rc<Cell<bool>>,
+        pending_watermark: u32,
+    ) {
         active.set(false);
+        self.ops.rollback_to(first_new);
+        let removed_roots = match self.pending.try_borrow_mut() {
+            Ok(mut pending) => pending.rollback_from(pending_watermark),
+            Err(_) => Vec::new(),
+        };
+        drop(removed_roots);
         if let Ok(mut state) = self.op_state.try_borrow_mut() {
             state.rollback_transaction();
         }
-        self.ops.rollback_to(first_new);
     }
 
     /// Installs a temporary `globalThis.Deno.core.ops` namespace containing
