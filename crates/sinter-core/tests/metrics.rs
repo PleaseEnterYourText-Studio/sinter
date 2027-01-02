@@ -188,6 +188,51 @@ fn op_marshal_records_byte_copies_and_completion_decode() {
 }
 
 #[test]
+fn batched_poll_settles_each_queued_completion_and_sums_queue_wait() {
+    let mut core = runtime();
+    core.eval_script(
+        "metrics-batch.js",
+        "globalThis.order = []; for (let i = 0; i < 2; i++) metricsApi.defer().then(v => { order.push(v); });",
+    )
+    .expect("create deferred promises");
+    let _ = core.take_metrics();
+    assert_eq!(core.pending_promise_count(), 2);
+
+    let sender = core.completion_sender();
+    sender
+        .try_fulfill(1, CompletionValue::Int(11))
+        .expect("queue first");
+    std::thread::sleep(Duration::from_millis(4));
+    sender
+        .try_fulfill(2, CompletionValue::Int(22))
+        .expect("queue second");
+    std::thread::sleep(Duration::from_millis(4));
+
+    // One poll drains both queued messages (batch boundary) and settles both
+    // promises in FIFO order.
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 2);
+    assert_eq!(core.pending_promise_count(), 0);
+
+    let metrics = core.take_metrics();
+    // queue_wait is a per-message sum: the first message waited ~8 ms and
+    // the second ~4 ms, so the total is well above the single-message wait.
+    assert!(
+        metrics.queue_wait >= Duration::from_millis(6),
+        "both messages' queue residence adds up: {metrics:?}"
+    );
+    assert!(
+        metrics.microtask_drain > Duration::ZERO,
+        "batched settlement drains their reactions: {metrics:?}"
+    );
+
+    let order = core
+        .eval_script("metrics-read.js", "order.join(',')")
+        .expect("eval");
+    assert_eq!(core.value_to_string(order).expect("string"), "11,22");
+}
+
+#[test]
 fn module_evaluation_counts_as_js_eval() {
     let mut core = RuntimeCore::new().expect("runtime");
     let graph = HostModuleGraph {

@@ -84,6 +84,69 @@ impl Extension for DemoExtension {
     }
 }
 
+fn op_wake_first(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let promise_id = invocation.create_pending_promise()?;
+    let _ = state.set_extension("wake_first_id", promise_id);
+    Ok(OpResult::Async { promise_id })
+}
+
+fn op_wake_second(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let promise_id = invocation.create_pending_promise()?;
+    let _ = state.set_extension("wake_second_id", promise_id);
+    Ok(OpResult::Async { promise_id })
+}
+
+/// Fulfils the promise created by `op_wake_second` from the owning thread.
+/// Called from a promise reaction during `drain_microtasks`, when
+/// `poll_event_loop` has already finished its completion-drain phase.
+fn op_wake_second_now(
+    state: &mut OpState,
+    invocation: &mut OpInvocation<'_>,
+) -> Result<OpResult, OpError> {
+    let promise_id = state
+        .extension::<u32>("wake_second_id")
+        .copied()
+        .ok_or_else(|| OpError::internal("no second promise id"))?;
+    let queued = invocation
+        .completion_sender()
+        .try_fulfill(promise_id, CompletionValue::Int(7))
+        .is_ok();
+    Ok(OpResult::Sync(Value::from_bool(queued)))
+}
+
+struct MicrotaskWakeExtension;
+
+impl Extension for MicrotaskWakeExtension {
+    fn name(&self) -> &'static str {
+        "microtask_wake"
+    }
+
+    fn ops(&self) -> Vec<OpDescriptor> {
+        vec![
+            OpDescriptor::asynchronous("op_wake_first", op_wake_first),
+            OpDescriptor::asynchronous("op_wake_second", op_wake_second),
+            OpDescriptor::sync("op_wake_second_now", op_wake_second_now),
+        ]
+    }
+
+    fn bootstrap_js(&self) -> &'static str {
+        r#"
+        const ops = Deno.core.ops;
+        globalThis.wakeDemo = {
+            first: () => ops.op_wake_first(),
+            second: () => ops.op_wake_second(),
+            wakeSecond: () => ops.op_wake_second_now(),
+        };
+        "#
+    }
+}
+
 fn op_mul(_: &mut OpState, invocation: &mut OpInvocation<'_>) -> Result<OpResult, OpError> {
     let a = invocation.arg_i32(0)?;
     let b = invocation.arg_i32(1)?;
@@ -852,6 +915,126 @@ fn async_ops_settle_through_poll_event_loop() {
         .expect("send");
     let report = core.poll_event_loop();
     assert_eq!(report.promises_settled, 0);
+}
+
+#[test]
+fn completion_enqueued_during_microtasks_settles_on_the_next_poll() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(MicrotaskWakeExtension)
+        .expect("register");
+
+    core.eval_script(
+        "microtask-wake.js",
+        r#"
+        globalThis.order = [];
+        globalThis.wokeSecond = false;
+        const first = wakeDemo.first();
+        const second = wakeDemo.second();
+        first.then((value) => {
+            order.push("first:" + value);
+            wokeSecond = wakeDemo.wakeSecond();
+        });
+        second.then((value) => { order.push("second:" + value); });
+        "#,
+    )
+    .expect("eval");
+    assert_eq!(core.pending_promise_count(), 2);
+
+    core.completion_sender()
+        .try_fulfill(1, CompletionValue::String("go".to_owned()))
+        .expect("queue first completion");
+
+    // First poll settles the first promise; its reaction runs during the
+    // microtask drain and enqueues the second completion (owner-thread send
+    // nested inside the drain, after `drain_completions` already ran).
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 1);
+    assert_eq!(core.pending_promise_count(), 1);
+    let woke = core.eval_script("woke.js", "wokeSecond").expect("eval");
+    assert!(
+        woke.as_bool(),
+        "owner-thread fulfill from a reaction must succeed without blocking"
+    );
+
+    // The message enqueued during the drain is not lost: the next poll
+    // settles it.
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 1);
+    assert_eq!(core.pending_promise_count(), 0);
+
+    let order = core
+        .eval_script("order.js", "order.join(',')")
+        .expect("eval");
+    assert_eq!(
+        core.value_to_string(order).expect("string"),
+        "first:go,second:7"
+    );
+}
+
+#[test]
+fn wait_for_progress_buffers_a_completion_and_poll_keeps_fifo_order() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(DemoExtension).expect("register");
+    core.eval_script(
+        "buffered.js",
+        "globalThis.order = []; for (let i = 0; i < 2; i++) demo.defer().then(v => order.push(v));",
+    )
+    .expect("eval");
+    assert_eq!(core.pending_promise_count(), 2);
+
+    // Nothing is queued: the wait times out without claiming progress.
+    assert!(!core.wait_for_progress(std::time::Duration::from_millis(5)));
+
+    let sender = core.completion_sender();
+    sender
+        .try_fulfill(1, CompletionValue::Int(10))
+        .expect("queue first");
+    // Receives one message into the runtime buffer without settling it.
+    assert!(core.wait_for_progress(std::time::Duration::from_secs(1)));
+    assert_eq!(core.pending_promise_count(), 2);
+
+    // The second message stays in the channel; one poll drains the buffer
+    // before the channel, preserving FIFO settlement order.
+    sender
+        .try_fulfill(2, CompletionValue::Int(20))
+        .expect("queue second");
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 2);
+    assert_eq!(core.pending_promise_count(), 0);
+
+    let order = core
+        .eval_script("order.js", "order.join(',')")
+        .expect("eval");
+    assert_eq!(core.value_to_string(order).expect("string"), "10,20");
+}
+
+#[test]
+fn wait_for_progress_wakes_on_a_worker_completion() {
+    let mut core = RuntimeCore::new().expect("runtime");
+    core.register_extension(DemoExtension).expect("register");
+    core.eval_script(
+        "wake.js",
+        "globalThis.out = ''; demo.defer().then(v => { out = v; });",
+    )
+    .expect("eval");
+    assert_eq!(core.pending_promise_count(), 1);
+
+    let sender = core.completion_sender();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        sender.fulfill(1, CompletionValue::String("woken".to_owned()))
+    });
+
+    // Only a completion message can make this return true (the wait would
+    // time out and return false otherwise), so waking is not lost.
+    assert!(core.wait_for_progress(std::time::Duration::from_secs(5)));
+    worker.join().expect("worker").expect("fulfill");
+    assert_eq!(core.pending_promise_count(), 1);
+
+    let report = core.poll_event_loop();
+    assert_eq!(report.promises_settled, 1);
+    let out = core.eval_script("read.js", "out").expect("eval");
+    assert_eq!(core.value_to_string(out).expect("string"), "woken");
 }
 
 #[test]
